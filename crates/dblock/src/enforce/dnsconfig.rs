@@ -240,9 +240,14 @@ fn primary_interface(sys: &dyn System) -> Option<String> {
     route_interface(sys, "default")
 }
 
-/// Interface `route -n get <dest>` would use.
+/// Interface `route -n get <dest>` would use (IPv6 literals need `-inet6`).
 fn route_interface(sys: &dyn System, dest: &str) -> Option<String> {
-    let r = sys.query("route", &["-n", "get", dest])?;
+    let args: &[&str] = if dest.contains(':') {
+        &["-n", "get", "-inet6", dest]
+    } else {
+        &["-n", "get", dest]
+    };
+    let r = sys.query("route", args)?;
     r.stdout.lines().find_map(|l| {
         l.trim()
             .strip_prefix("interface:")
@@ -509,12 +514,17 @@ mod tests {
         );
         f.canned
             .insert("route -n get 8.8.8.8".into(), "  interface: en0\n".into());
+        f.canned.insert(
+            "route -n get -inet6 fd00::53".into(),
+            "  interface: utun4\n".into(),
+        );
         let ips: Vec<IpAddr> = vec![
             "10.9.0.1".parse().unwrap(),
             "8.8.8.8".parse().unwrap(),
             "9.9.9.9".parse().unwrap(),
+            "fd00::53".parse().unwrap(),
         ];
-        assert_eq!(tunnel_routed(&f, &ips), vec![ips[0]]);
+        assert_eq!(tunnel_routed(&f, &ips), vec![ips[0], ips[3]]);
     }
 
     const SCUTIL: &str = "DNS configuration\n\nresolver #1\n  search domain[0] : lan\n  nameserver[0] : 127.0.0.1\n  flags    : Request A records\n\nresolver #2\n  domain   : corp.example\n  nameserver[0] : 10.8.0.1\n  nameserver[1] : 10.8.0.2\n\nresolver #3\n  domain   : local\n  options  : mdns\n  timeout  : 5\n\nDNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.1.1\n  if_index : 6 (en0)\n";

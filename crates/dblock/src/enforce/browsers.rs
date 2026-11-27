@@ -31,6 +31,8 @@ pub const CHROMIUM: [&str; 8] = [
 ];
 pub const FIREFOX: &str = "org.mozilla.firefox";
 
+const EMPTY_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+
 /// (policy domain path, key) we wrote.
 pub type Written = Vec<(String, String)>;
 
@@ -98,9 +100,10 @@ pub fn apply(sys: &dyn System) -> Applied {
             }
             Ok(Some(map)) => map,
             Ok(None) => {
-                if !sys
-                    .exec("plutil", &["-create", "xml1", &file])
-                    .is_some_and(|o| o.ok)
+                // Written directly (not `plutil -create`, which older macOS lacks).
+                if sys
+                    .write_file(std::path::Path::new(&file), EMPTY_PLIST.as_bytes())
+                    .is_err()
                 {
                     out.ok = false;
                     continue;
@@ -173,7 +176,13 @@ mod tests {
         assert_eq!(a.written.len(), CHROMIUM.len() + 2);
         let calls = f.calls.lock().unwrap().clone();
         assert_eq!(calls[0], "mkdir -p /Library/Managed Preferences");
-        assert!(calls.contains(&format!("plutil -create xml1 {CHROME}.plist")));
+        let created = f
+            .files
+            .lock()
+            .unwrap()
+            .get(&format!("{CHROME}.plist"))
+            .cloned();
+        assert_eq!(created.as_deref(), Some(EMPTY_PLIST.as_bytes()));
         assert!(calls.contains(&format!(
             "plutil -insert DnsOverHttpsMode -json \"off\" {CHROME}.plist"
         )));
@@ -227,10 +236,10 @@ mod tests {
         assert_eq!(a.conflicts, 0);
         assert_eq!(a.written.len(), CHROMIUM.len() + 1);
         assert!(!f
-            .calls
+            .files
             .lock()
             .unwrap()
-            .contains(&format!("plutil -create xml1 {CHROME}.plist")));
+            .contains_key(&format!("{CHROME}.plist")));
     }
 
     #[test]
@@ -272,6 +281,11 @@ mod tests {
             .unwrap()
             .iter()
             .any(|c| c.contains("com.google.Chrome.plist")));
+        assert!(!f
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&format!("{CHROME}.plist")));
         // Same when plutil itself fails on an existing file.
         let mut f = Fake {
             fail_cmds: vec!["plutil".into()],
@@ -280,7 +294,7 @@ mod tests {
         plist(&mut f, CHROME, r#"{"DnsOverHttpsMode":"off"}"#);
         let a = apply(&f);
         assert_eq!(a.conflicts, 1);
-        assert!(!a.ok && a.written.is_empty(), "other files: create fails");
+        assert!(!a.ok && a.written.is_empty(), "other files: inserts fail");
     }
 
     #[test]
