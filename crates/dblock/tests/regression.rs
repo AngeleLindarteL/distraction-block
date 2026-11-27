@@ -67,9 +67,9 @@ fn dst_fall_back_day_of_25h_does_not_double_rollover() {
 }
 
 #[test]
-fn date_jump_plus_reboot_without_sntp_cannot_end_total() {
+fn date_jump_plus_reboot_without_network_time_cannot_end_total() {
     // Total requested at t0; the user moves the date 3 days ahead, turns
-    // Wi-Fi off and reboots. Without SNTP the clock restarts from the last
+    // Wi-Fi off and reboots. Without network time the clock restarts from the last
     // persisted trusted time, not from the jumped wall clock.
     let t0 = 1_800_000_000;
     let mut e = total_engine(|_| {});
@@ -86,7 +86,7 @@ fn date_jump_plus_reboot_without_sntp_cannot_end_total() {
     e.tick(&c(after_boot));
     assert!(e.state.protection.on, "24 h haven't really passed");
     assert_eq!(e.state.unlocks_today, 1, "ladder not reset");
-    // Once SNTP answers, real time takes over.
+    // Once network time is available, real time takes over.
     let mut synced = rebooted;
     synced.resync(t0 + DEACTIVATION_SECS + 300, 700);
     e.tick(&c(synced.at(700)));

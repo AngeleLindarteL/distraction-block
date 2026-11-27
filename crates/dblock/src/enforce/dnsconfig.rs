@@ -126,13 +126,24 @@ pub fn reset_orphans(sys: &dyn System) {
     }
 }
 
-/// Resolvers from `scutil --dns` (the main section, not the scoped one).
+/// Resolvers from `scutil --dns`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolvers {
-    /// Resolvers without a domain: what normal lookups use.
+    /// Resolvers without a domain on a normal interface: what lookups use.
     pub default: Vec<IpAddr>,
+    /// Resolvers without a domain on a tunnel interface (full-tunnel VPN).
+    pub tunnel: Vec<IpAddr>,
     /// Domain-scoped resolvers (e.g. VPN split-DNS), excluding mDNS.
     pub supplemental: Vec<IpAddr>,
+    /// Per-interface resolvers from the "scoped queries" section.
+    pub scoped: Vec<(String, IpAddr)>,
+}
+
+/// VPN tunnel interfaces.
+pub fn is_tunnel(iface: &str) -> bool {
+    ["utun", "ipsec", "ppp"]
+        .iter()
+        .any(|p| iface.starts_with(p))
 }
 
 impl Resolvers {
@@ -151,13 +162,10 @@ fn scutil_field<'a>(block: &'a str, name: &'static str) -> impl Iterator<Item = 
 
 pub fn parse_scutil_dns(out: &str) -> Resolvers {
     let mut r = Resolvers::default();
-    for block in out
-        .split("DNS configuration (for scoped queries)")
-        .next()
-        .unwrap_or("")
-        .split("resolver #")
-        .skip(1)
-    {
+    let mut sections = out.split("DNS configuration (for scoped queries)");
+    let main = sections.next().unwrap_or("");
+    let scoped = sections.next().unwrap_or("");
+    for block in main.split("resolver #").skip(1) {
         let field = |name: &'static str| scutil_field(block, name);
         if field("options").any(|v| v.contains("mdns")) {
             continue;
@@ -165,11 +173,29 @@ pub fn parse_scutil_dns(out: &str) -> Resolvers {
         let ips = field("nameserver").filter_map(|v| v.parse::<IpAddr>().ok());
         if field("domain").next().is_some() {
             r.supplemental.extend(ips);
+        } else if interface_of(block).is_some_and(|i| is_tunnel(&i)) {
+            r.tunnel.extend(ips);
         } else {
             r.default.extend(ips);
         }
     }
+    for block in scoped.split("resolver #").skip(1) {
+        if let Some(i) = interface_of(block) {
+            r.scoped.extend(
+                scutil_field(block, "nameserver")
+                    .filter_map(|v| v.parse::<IpAddr>().ok())
+                    .map(|ip| (i.clone(), ip)),
+            );
+        }
+    }
     r
+}
+
+/// Interface name from an `if_index : 18 (utun3)` line.
+fn interface_of(block: &str) -> Option<String> {
+    let v = scutil_field(block, "if_index").next()?;
+    let name = v.split_once('(')?.1.trim_end_matches(')');
+    Some(name.to_string())
 }
 
 /// Restores the recorded originals and clears the backup.
@@ -180,28 +206,62 @@ pub fn restore(sys: &dyn System, backup: &mut DnsBackup) {
     *backup = DnsBackup::default();
 }
 
-/// Upstream servers, captured from the primary network service: its original
-/// manual servers (saved before we overrode it), then the DHCP-provided
-/// servers of the primary interface, then fixed fallbacks. Never loopback.
-pub fn discover_upstreams(sys: &dyn System, backup: &DnsBackup) -> Vec<SocketAddr> {
+/// What the network itself offers, for forwarding and for the pf allow-list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// Where we forward: original manual servers of the primary service, the
+    /// network's servers, then fixed fallbacks. Never loopback.
+    pub upstreams: Vec<SocketAddr>,
+    /// The primary interface's own DNS servers: DHCP (IPv4) and RDNSS (IPv6,
+    /// from the scoped `scutil --dns` section). The captive-portal assistant
+    /// queries these directly.
+    pub network_dns: Vec<IpAddr>,
+}
+
+pub fn discover(sys: &dyn System, backup: &DnsBackup) -> Discovery {
     let iface = primary_interface(sys);
-    let mut list: Vec<String> = iface
+    let manual: Vec<String> = iface
         .as_deref()
         .and_then(|i| service_for_interface(sys, i))
         .and_then(|svc| backup.originals.get(&svc).cloned())
         .unwrap_or_default();
+    let mut network: Vec<IpAddr> = Vec::new();
     if let Some(i) = &iface {
         if let Some(o) = sys.query("ipconfig", &["getoption", i, "domain_name_server"]) {
-            list.extend(o.stdout.split_whitespace().map(String::from));
+            network.extend(
+                o.stdout
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<IpAddr>().ok()),
+            );
+        }
+        if let Some(o) = sys.query("scutil", &["--dns"]) {
+            network.extend(
+                parse_scutil_dns(&o.stdout)
+                    .scoped
+                    .into_iter()
+                    .filter(|(name, ip)| name == i && ip.is_ipv6())
+                    .map(|(_, ip)| ip),
+            );
         }
     }
-    list.extend(FALLBACK_UPSTREAMS.iter().map(|s| s.to_string()));
+    network.retain(|ip| !ip.is_loopback());
     let mut seen = BTreeSet::new();
-    list.into_iter()
+    let upstreams = manual
+        .iter()
         .filter_map(|s| s.parse::<IpAddr>().ok())
+        .chain(network.iter().copied())
+        .chain(
+            FALLBACK_UPSTREAMS
+                .iter()
+                .filter_map(|s| s.parse::<IpAddr>().ok()),
+        )
         .filter(|ip| !ip.is_loopback() && seen.insert(*ip))
         .map(|ip| SocketAddr::new(ip, 53))
-        .collect()
+        .collect();
+    Discovery {
+        upstreams,
+        network_dns: network,
+    }
 }
 
 fn primary_interface(sys: &dyn System) -> Option<String> {
@@ -327,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn upstreams_from_primary_service_then_dhcp_then_fallbacks() {
+    fn discovery_from_primary_service_network_then_fallbacks() {
         let mut f = Fake::default();
         f.canned
             .insert("route -n get default".into(), "  interface: en0\n".into());
@@ -337,25 +397,49 @@ mod tests {
             "ipconfig getoption en0 domain_name_server".into(),
             "192.168.1.1\n".into(),
         );
+        f.canned.insert(
+            "scutil --dns".into(),
+            "DNS configuration\n\nDNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.1.1\n  nameserver[1] : 2001:db8::53\n  if_index : 6 (en0)\n\nresolver #2\n  nameserver[0] : 2001:db8::99\n  if_index : 7 (en1)\n".into(),
+        );
         let mut b = DnsBackup::default();
         b.originals
             .insert("Wi-Fi".into(), vec!["10.0.0.53".into(), "127.0.0.1".into()]);
         b.originals
             .insert("Ethernet".into(), vec!["172.16.0.1".into()]);
-        let ips: Vec<String> = discover_upstreams(&f, &b)
-            .iter()
-            .map(|a| a.ip().to_string())
-            .collect();
-        assert_eq!(ips, vec!["10.0.0.53", "192.168.1.1", "1.1.1.1", "9.9.9.9"]);
+        let d = discover(&f, &b);
+        let ips: Vec<String> = d.upstreams.iter().map(|a| a.ip().to_string()).collect();
+        assert_eq!(
+            ips,
+            vec![
+                "10.0.0.53",
+                "192.168.1.1",
+                "2001:db8::53",
+                "1.1.1.1",
+                "9.9.9.9"
+            ]
+        );
+        assert_eq!(
+            d.network_dns,
+            vec![
+                "192.168.1.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::53".parse().unwrap()
+            ]
+        );
         // Duplicates collapse; nothing known → only fallbacks.
         b.originals
             .insert("Wi-Fi".into(), vec!["192.168.1.1".into(), "1.1.1.1".into()]);
-        let ips: Vec<String> = discover_upstreams(&f, &b)
+        assert_eq!(discover(&f, &b).upstreams.len(), 4);
+        let none = discover(&Fake::default(), &b);
+        assert_eq!(none.upstreams.len(), 2);
+        assert!(none.network_dns.is_empty());
+        f.canned.insert(
+            "ipconfig getoption en0 domain_name_server".into(),
+            "127.0.0.1\n".into(),
+        );
+        assert!(!discover(&f, &b)
+            .network_dns
             .iter()
-            .map(|a| a.ip().to_string())
-            .collect();
-        assert_eq!(ips, vec!["192.168.1.1", "1.1.1.1", "9.9.9.9"]);
-        assert_eq!(discover_upstreams(&Fake::default(), &b).len(), 2);
+            .any(|ip| ip.is_loopback()));
     }
 
     const SCUTIL: &str = "DNS configuration\n\nresolver #1\n  search domain[0] : lan\n  nameserver[0] : 127.0.0.1\n  flags    : Request A records\n\nresolver #2\n  domain   : corp.example\n  nameserver[0] : 10.8.0.1\n  nameserver[1] : 10.8.0.2\n\nresolver #3\n  domain   : local\n  options  : mdns\n  timeout  : 5\n\nDNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.1.1\n  if_index : 6 (en0)\n";
@@ -369,6 +453,22 @@ mod tests {
         let bypass = SCUTIL.replacen("127.0.0.1", "8.8.8.8", 1);
         assert!(parse_scutil_dns(&bypass).bypassed());
         assert_eq!(parse_scutil_dns(""), Resolvers::default());
+        assert_eq!(
+            r.scoped,
+            vec![("en0".to_string(), "192.168.1.1".parse().unwrap())]
+        );
+        // A full-tunnel VPN's resolver is a tunnel resolver, not a bypass.
+        let vpn = SCUTIL.replacen(
+            "nameserver[0] : 127.0.0.1\n",
+            "nameserver[0] : 10.9.0.1\n  if_index : 20 (utun4)\n",
+            1,
+        );
+        let r = parse_scutil_dns(&vpn);
+        assert_eq!(r.tunnel, vec!["10.9.0.1".parse::<IpAddr>().unwrap()]);
+        assert!(r.default.is_empty() && !r.bypassed());
+        assert!(is_tunnel("ipsec0") && is_tunnel("ppp0") && !is_tunnel("en0"));
+        let no_paren = "resolver #1\n  nameserver[0] : 8.8.8.8\n  if_index : 6\n";
+        assert_eq!(parse_scutil_dns(no_paren).default.len(), 1);
     }
 
     #[test]

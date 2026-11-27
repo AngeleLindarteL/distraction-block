@@ -4,6 +4,9 @@ name: Package
 on:
   workflow_call:
 
+env:
+  TAURI_CLI_VERSION: 2.12.6
+
 jobs:
   pkg:
     runs-on: macos-latest
@@ -16,10 +19,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-tauri
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}
+          key: tauri-cli-${{ env.TAURI_CLI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: tauri-cli
         if: steps.tauri-cache.outputs.cache-hit != 'true'
-        run: cargo install tauri-cli --locked --version "^2"
+        run: cargo install tauri-cli --locked --version "$TAURI_CLI_VERSION"
       - name: Construir instalador
         run: ./scripts/package.sh
       - uses: actions/upload-artifact@v4

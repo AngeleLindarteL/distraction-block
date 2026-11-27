@@ -12,8 +12,8 @@ exclude_re = [
   # their mutants just hang or fail to bind, i.e. time out).
   "dns.rs:.*(replace|in) (bind|serve|serve_tcp)\\b",
   "daemon.rs:.*(replace|in) bind_ipc\\b",
-  "clock.rs:.*(replace|in) sntp_now\\b",
-  "daemon.rs:.*(replace|in) spawn_sntp\\b",
+  # Network time sync loop (retries forever; its pieces are unit-tested).
+  "daemon.rs:.*(replace|in) spawn_clock_sync\\b",
   # Cadence of the main loop's periodic housekeeping (save every 60 s, DNS
   # check every 5 s, upstream refresh every 30 s): running them more or less often is
   # not observable in a test without waiting minutes. What they do is tested.

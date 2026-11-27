@@ -8,11 +8,15 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   package:
     uses: ./.github/workflows/package.yml
 
   publish:
-    needs: package
+    # A tag on an untested commit must not ship.
+    needs: [test, package]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

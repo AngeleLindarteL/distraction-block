@@ -1,16 +1,18 @@
 //! Trusted time. The wall clock is read once at start-up (and only as a lower
 //! bound); afterwards time advances with the monotonic clock, re-anchored to
-//! SNTP when reachable. Changing the Mac's date therefore can't complete a
+//! the HTTPS `Date` header (TLS-authenticated) when reachable. Changing the Mac's date therefore can't complete a
 //! Total deactivation, finish an unlock wait or reset the daily counters.
 
+use crate::enforce::System;
 use crate::rules::Clock;
 use chrono::{Local, LocalResult, TimeZone};
-use std::net::{ToSocketAddrs, UdpSocket};
-use std::time::Duration;
 
-/// SNTP servers, tried in order.
-pub const SNTP_SERVERS: [&str; 2] = ["time.apple.com:123", "time.google.com:123"];
-const NTP_UNIX_OFFSET: i64 = 2_208_988_800;
+/// HTTPS servers whose `Date` header is used, tried in order.
+pub const TIME_URLS: [&str; 3] = [
+    "https://www.apple.com",
+    "https://www.google.com",
+    "https://www.cloudflare.com",
+];
 
 /// Unix time anchored to a monotonic reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,11 +22,11 @@ pub struct TrustedClock {
 }
 
 impl TrustedClock {
-    /// `sntp` wins when available. Otherwise the last trusted time we
+    /// A network time reading wins when available. Otherwise the last trusted time we
     /// persisted (the wall clock may have been moved forward while we were
     /// down). The wall clock is used only on a fresh install.
-    pub fn start(sntp: Option<i64>, wall: i64, last_trusted: Option<i64>, mono: i64) -> Self {
-        let anchor_unix = sntp.or(last_trusted).unwrap_or(wall);
+    pub fn start(net: Option<i64>, wall: i64, last_trusted: Option<i64>, mono: i64) -> Self {
+        let anchor_unix = net.or(last_trusted).unwrap_or(wall);
         Self {
             anchor_unix,
             anchor_mono: mono,
@@ -36,9 +38,9 @@ impl TrustedClock {
         self.anchor_unix + (mono - self.anchor_mono)
     }
 
-    /// Re-anchors to a fresh SNTP reading.
-    pub fn resync(&mut self, sntp: i64, mono: i64) {
-        self.anchor_unix = sntp;
+    /// Re-anchors to a fresh network time reading.
+    pub fn resync(&mut self, net: i64, mono: i64) {
+        self.anchor_unix = net;
         self.anchor_mono = mono;
     }
 }
@@ -73,36 +75,36 @@ pub fn local_clock(ts: i64) -> Clock {
     }
 }
 
-/// Parses the transmit timestamp of an SNTP reply.
-pub fn parse_sntp(reply: &[u8]) -> Option<i64> {
-    if reply.len() < 48 || reply[0] & 0x07 != 4 {
-        return None;
-    }
-    let secs = u32::from_be_bytes([reply[40], reply[41], reply[42], reply[43]]) as i64;
-    (secs != 0).then_some(secs - NTP_UNIX_OFFSET)
+/// Parses the `Date:` header (RFC 7231 IMF-fixdate) out of response headers.
+pub fn parse_http_date(headers: &str) -> Option<i64> {
+    headers.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if !k.trim().eq_ignore_ascii_case("date") {
+            return None;
+        }
+        chrono::DateTime::parse_from_rfc2822(v.trim())
+            .ok()
+            .map(|d| d.timestamp())
+    })
 }
 
-/// Queries the SNTP servers (2 s timeout each). Blocking.
-pub fn sntp_now() -> Option<i64> {
-    SNTP_SERVERS.iter().find_map(|server| {
-        let addr = server.to_socket_addrs().ok()?.find(|a| a.is_ipv4())?;
-        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        let mut req = [0u8; 48];
-        req[0] = 0x1B; // LI 0, version 3, mode 3 (client)
-        sock.send_to(&req, addr).ok()?;
-        let mut buf = [0u8; 64];
-        let n = sock.recv(&mut buf).ok()?;
-        parse_sntp(&buf[..n])
+/// Current time from the first HTTPS server that answers, via macOS's own
+/// `curl` (TLS authenticates the server, so the date can't be spoofed by the
+/// local network). Blocking.
+pub fn https_time(sys: &dyn System) -> Option<i64> {
+    TIME_URLS.iter().find_map(|url| {
+        let out = sys.query("curl", &["-sI", "--max-time", "5", url])?;
+        out.ok.then(|| parse_http_date(&out.stdout)).flatten()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enforce::fake::Fake;
 
     #[test]
-    fn anchor_prefers_sntp_then_persisted_and_wall_only_on_fresh_install() {
+    fn anchor_prefers_network_then_persisted_and_wall_only_on_fresh_install() {
         assert_eq!(
             TrustedClock::start(Some(500), 900, Some(1000), 0).at(0),
             500
@@ -121,18 +123,33 @@ mod tests {
     }
 
     #[test]
-    fn sntp_reply_parsing() {
-        let mut r = [0u8; 48];
-        r[0] = 0x24; // mode 4 (server)
-        let ntp = (1_800_000_000i64 + NTP_UNIX_OFFSET) as u32;
-        r[40..44].copy_from_slice(&ntp.to_be_bytes());
-        assert_eq!(parse_sntp(&r), Some(1_800_000_000));
-        assert_eq!(parse_sntp(&r[..47]), None);
-        r[0] = 0x23; // mode 3: not a server reply
-        assert_eq!(parse_sntp(&r), None);
-        let mut z = [0u8; 48];
-        z[0] = 0x24;
-        assert_eq!(parse_sntp(&z), None);
+    fn http_date_parsing_and_fallbacks() {
+        let h = "HTTP/2 200 \r\ncontent-type: text/html\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+        assert_eq!(parse_http_date(h), Some(784_111_777));
+        assert_eq!(parse_http_date("Date: nope\r\n"), None);
+        assert_eq!(
+            parse_http_date("x-date: Sun, 06 Nov 1994 08:49:37 GMT\n"),
+            None
+        );
+        assert_eq!(parse_http_date(""), None);
+        let mut f = Fake::default();
+        assert_eq!(https_time(&f), None);
+        f.canned.insert(
+            "curl -sI --max-time 5 https://www.google.com".into(),
+            "HTTP/2 200\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n".into(),
+        );
+        assert_eq!(https_time(&f), Some(784_111_777));
+        f.canned.insert(
+            "curl -sI --max-time 5 https://www.apple.com".into(),
+            "HTTP/2 200\r\n".into(),
+        );
+        assert_eq!(
+            https_time(&f),
+            Some(784_111_777),
+            "header-less answer skipped"
+        );
+        f.fail_cmds = vec!["curl".into()];
+        assert_eq!(https_time(&f), None, "a failed curl is ignored");
     }
 
     #[test]

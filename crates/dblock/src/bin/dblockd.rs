@@ -29,7 +29,7 @@ fn parse(args: &[String]) -> Result<Config, String> {
         upstreams: vec![],
         hosts_path: PathBuf::from("/etc/hosts"),
         minute_secs: 60,
-        sntp: true,
+        time_sync: true,
     };
     if dev {
         cfg.mode = DaemonMode::Dev;
@@ -37,7 +37,7 @@ fn parse(args: &[String]) -> Result<Config, String> {
         cfg.state_dir = PathBuf::from("./.dev-state");
         cfg.socket = PathBuf::from(DEV_SOCKET);
         cfg.dns_addrs = vec![SocketAddr::from(([127, 0, 0, 1], 5354))];
-        cfg.sntp = false;
+        cfg.time_sync = false;
     }
     let mut it = args.iter();
     while let Some(a) = it.next() {

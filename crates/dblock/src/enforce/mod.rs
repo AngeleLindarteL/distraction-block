@@ -105,7 +105,7 @@ pub mod fake {
         fn query(&self, cmd: &str, args: &[&str]) -> Option<Output> {
             if let Some(out) = self.canned.get(&format!("{cmd} {}", args.join(" "))) {
                 return Some(Output {
-                    ok: true,
+                    ok: !self.fail_cmds.iter().any(|c| c == cmd),
                     stdout: out.clone(),
                     stderr: String::new(),
                 });

@@ -1,6 +1,6 @@
 //! Daemon runtime: shared state, enforcement, IPC server, restore and shutdown.
 
-use crate::clock::{local_clock, monotonic_secs, sntp_now, TrustedClock};
+use crate::clock::{https_time, local_clock, monotonic_secs, TrustedClock};
 use crate::dns;
 use crate::enforce::{browsers, dnsconfig, flush_dns_cache, hosts, pf, System};
 use crate::ipc::{DaemonMode, Request, Response, Status, MAX_LINE};
@@ -19,9 +19,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
 
-/// SNTP: retry until the first success, then re-anchor periodically.
-const SNTP_RETRY: Duration = Duration::from_secs(30);
-const SNTP_RESYNC: Duration = Duration::from_secs(4 * 3600);
+/// Network time: retry until the first success, then re-anchor periodically.
+const TIME_RETRY: Duration = Duration::from_secs(30);
+const TIME_RESYNC: Duration = Duration::from_secs(4 * 3600);
 /// Cheap check that system DNS still points at us.
 const DNS_CHECK: Duration = Duration::from_secs(5);
 
@@ -35,8 +35,8 @@ pub struct Config {
     pub upstreams: Vec<SocketAddr>,
     pub hosts_path: PathBuf,
     pub minute_secs: i64,
-    /// Anchor the clock to SNTP (off in dev/tests: no network needed).
-    pub sntp: bool,
+    /// Anchor the clock to network time (off in dev/tests: no network needed).
+    pub time_sync: bool,
 }
 
 struct Inner {
@@ -54,6 +54,9 @@ struct Failures {
     dns_guard: bool,
     hosts: bool,
     browsers: bool,
+    browser_conflict: bool,
+    clock_unsynced: bool,
+    vpn: bool,
 }
 
 impl Failures {
@@ -70,6 +73,9 @@ impl Failures {
             (self.pf, "No se pudo cargar el cortafuegos (pf)."),
             (self.dns_guard, "pf rechazó la regla que impide cambiar el DNS: cambiarlo a mano puede saltarse el filtro."),
             (self.hosts, "No se pudo actualizar /etc/hosts."),
+            (self.vpn, "VPN activa: el filtro DNS no se aplica."),
+            (self.clock_unsynced, "Reloj sin sincronizar: se usa la última hora conocida."),
+            (self.browser_conflict, "Una política de navegador existente impide desactivar su DNS cifrado."),
             (
                 self.browsers,
                 "No se pudieron aplicar las políticas de los navegadores.",
@@ -97,7 +103,9 @@ pub struct Shared {
     fixed_upstreams: Vec<SocketAddr>,
     inner: Mutex<Inner>,
     seen: Mutex<SeenIps>,
-    /// Domain-scoped resolvers currently allowed by the pf DNS guard.
+    /// The primary network's own DNS servers (DHCP/RDNSS).
+    network_dns: Mutex<Vec<IpAddr>>,
+    /// Resolvers currently allowed by the pf DNS guard (besides loopback).
     dns_allow: Mutex<Vec<IpAddr>>,
     /// Whether browser policies are currently applied (None = unknown).
     browsers_on: Mutex<Option<bool>>,
@@ -137,6 +145,7 @@ impl Shared {
                 clock,
             }),
             seen: Mutex::new(SeenIps::default()),
+            network_dns: Mutex::new(Vec::new()),
             dns_allow: Mutex::new(Vec::new()),
             browsers_on: Mutex::new(None),
             upstreams: RwLock::new(vec![]),
@@ -251,7 +260,9 @@ impl Shared {
     fn refresh_upstreams(&self) {
         let list = if self.fixed_upstreams.is_empty() {
             let backup = lock(&self.inner).dstate.dns.clone();
-            dnsconfig::discover_upstreams(&*self.sys, &backup)
+            let d = dnsconfig::discover(&*self.sys, &backup);
+            *lock(&self.network_dns) = d.network_dns;
+            d.upstreams
         } else {
             self.fixed_upstreams.clone()
         };
@@ -277,18 +288,24 @@ impl Shared {
     }
 
     /// Cheap periodic check (`scutil --dns`): keeps the pf DNS allow-list in
-    /// sync with domain-scoped resolvers and re-asserts our DNS if normal
+    /// sync, reports an active VPN and re-asserts our DNS if normal
     /// lookups would go elsewhere, flushing the cache when it had to fix it.
     fn check_dns(&self, guard: bool) {
         let Some(out) = self.sys.query("scutil", &["--dns"]) else {
             return;
         };
         let r = dnsconfig::parse_scutil_dns(&out.stdout);
+        self.set_failure(|f| f.vpn = !r.tunnel.is_empty());
         if guard {
+            // Domain-scoped (split-DNS), full-tunnel VPN and the network's own
+            // (captive portal) resolvers stay reachable for mDNSResponder.
+            let mut want: Vec<IpAddr> = r.supplemental.clone();
+            want.extend(&r.tunnel);
+            want.extend(lock(&self.network_dns).iter());
             let mut allow = lock(&self.dns_allow);
-            if *allow != r.supplemental {
-                pf::set_dns_allow(&*self.sys, &r.supplemental);
-                allow.clone_from(&r.supplemental);
+            if *allow != want {
+                pf::set_dns_allow(&*self.sys, &want);
+                *allow = want;
             }
         }
         if r.bypassed() && self.assert_dns() {
@@ -297,27 +314,34 @@ impl Shared {
     }
 
     /// Browser DoH policies follow protection: applied when it turns on,
-    /// removed when it turns off (and at start-up if left over).
-    fn sync_browsers(&self) {
+    /// removed when it turns off (and at start-up if left over). With
+    /// `recheck`, missing keys are re-applied while on.
+    fn sync_browsers(&self, recheck: bool) {
         let on = lock(&self.inner).engine.state.protection.on;
         let mut cur = lock(&self.browsers_on);
-        if *cur == Some(on) {
+        if *cur == Some(on) && !(on && recheck) {
             return;
         }
         if on {
-            let (ok, written) = browsers::apply(&*self.sys);
+            let a = browsers::apply(&*self.sys);
             let mut g = lock(&self.inner);
-            for k in written {
+            for k in a.written {
                 if !g.dstate.browser_keys.contains(&k) {
                     g.dstate.browser_keys.push(k);
                 }
             }
             drop(g);
-            self.set_failure(|f| f.browsers = !ok);
+            self.set_failure(|f| {
+                f.browsers = !a.ok;
+                f.browser_conflict = a.conflicts > 0;
+            });
         } else {
             let keys = std::mem::take(&mut lock(&self.inner).dstate.browser_keys);
             browsers::remove(&*self.sys, &keys);
-            self.set_failure(|f| f.browsers = false);
+            self.set_failure(|f| {
+                f.browsers = false;
+                f.browser_conflict = false;
+            });
         }
         *cur = Some(on);
         drop(cur);
@@ -444,18 +468,25 @@ async fn blocking(shared: &Arc<Shared>, f: impl FnOnce(&Shared) + Send + 'static
     let _ = tokio::task::spawn_blocking(move || f(&s)).await;
 }
 
-/// Re-anchors the trusted clock with SNTP: every `SNTP_RETRY` until the
-/// first success, then every `SNTP_RESYNC`. Never blocks start-up.
-fn spawn_sntp(shared: Arc<Shared>) {
+/// Re-anchors the trusted clock with the HTTPS `Date` header: every
+/// `TIME_RETRY` until the first success, then every `TIME_RESYNC`. Never
+/// blocks start-up. Until it succeeds the UI reports an unsynced clock.
+fn spawn_clock_sync(shared: Arc<Shared>) {
+    shared.set_failure(|f| f.clock_unsynced = true);
     tokio::spawn(async move {
         loop {
-            let t = tokio::task::spawn_blocking(sntp_now).await.ok().flatten();
+            let s = shared.clone();
+            let t = tokio::task::spawn_blocking(move || https_time(&*s.sys))
+                .await
+                .ok()
+                .flatten();
             let wait = match t {
                 Some(t) => {
                     lock(&shared.inner).clock.resync(t, monotonic_secs());
-                    SNTP_RESYNC
+                    shared.set_failure(|f| f.clock_unsynced = false);
+                    TIME_RESYNC
                 }
-                None => SNTP_RETRY,
+                None => TIME_RETRY,
             };
             tokio::time::sleep(wait).await;
         }
@@ -471,7 +502,7 @@ pub async fn run(cfg: Config) -> i32 {
             return 1;
         }
     };
-    let use_sntp = cfg.sntp;
+    let time_sync = cfg.time_sync;
     let socket = cfg.socket.clone();
     let dns_addrs = cfg.dns_addrs.clone();
     let shared = Arc::new(Shared::new(cfg, store));
@@ -495,8 +526,8 @@ pub async fn run(cfg: Config) -> i32 {
     } else {
         crate::log!("no se pudo abrir el puerto DNS: la configuración DNS no se modifica");
     }
-    if use_sntp {
-        spawn_sntp(shared.clone());
+    if time_sync {
+        spawn_clock_sync(shared.clone());
     }
 
     // 2. pf (releasing a token left by a crash first). The DNS guard only
@@ -569,7 +600,7 @@ pub async fn run(cfg: Config) -> i32 {
             blocking(&shared, move |s| s.apply(&old, &new)).await;
             applied = Some(snap);
         }
-        blocking(&shared, |s| s.sync_browsers()).await;
+        blocking(&shared, |s| s.sync_browsers(false)).await;
         // Persist at least every minute (also keeps the trusted time fresh).
         if last_save.elapsed() >= Duration::from_secs(60) {
             last_save = Instant::now();
@@ -577,6 +608,7 @@ pub async fn run(cfg: Config) -> i32 {
                 if s.usage_dirty.load(Ordering::Relaxed) {
                     s.save_usage();
                 }
+                s.sync_browsers(true);
                 s.save_state();
             })
             .await;
@@ -627,7 +659,7 @@ mod tests {
             upstreams: vec!["127.0.0.2:53".parse().unwrap()],
             hosts_path: hosts,
             minute_secs: 60,
-            sntp: false,
+            time_sync: false,
         };
         (Shared::new(cfg, store), fake, dir)
     }
@@ -709,8 +741,11 @@ mod tests {
             dns_guard: true,
             hosts: true,
             browsers: true,
+            browser_conflict: true,
+            clock_unsynced: true,
+            vpn: true,
         };
-        assert_eq!(all.messages().len(), 6);
+        assert_eq!(all.messages().len(), 9);
         assert!(Failures::default().messages().is_empty());
         let one = Failures {
             browsers: true,
@@ -746,7 +781,32 @@ mod tests {
         s.save_state();
         let st: DaemonState = s.store.load("state.json");
         assert!(st.engine.protection.on);
-        assert_eq!(st.trusted_ts, Some(s.now().ts));
+        let saved = st.trusted_ts.unwrap();
+        assert!(
+            (s.now().ts - saved).abs() <= 1,
+            "saved trusted time is current"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn browser_conflict_is_reported() {
+        let (s, _fake, dir) = shared("browsers-conflict");
+        let mut f = Fake::default();
+        f.canned.insert(
+            "plutil -convert json -o - /Library/Managed Preferences/com.google.Chrome.plist".into(),
+            r#"{"DnsOverHttpsMode":"secure"}"#.into(),
+        );
+        let s = Shared {
+            sys: Box::new(f),
+            ..s
+        };
+        s.handle(Request::SetProtection {
+            on: true,
+            mode: Mode::Suave,
+        });
+        s.sync_browsers(false);
+        assert!(s.status().problems.iter().any(|m| m.contains("existente")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -786,8 +846,8 @@ mod tests {
 
     #[test]
     fn constants() {
-        assert_eq!(SNTP_RESYNC.as_secs(), 4 * 3600);
-        assert_eq!(SNTP_RETRY.as_secs(), 30);
+        assert_eq!(TIME_RESYNC.as_secs(), 4 * 3600);
+        assert_eq!(TIME_RETRY.as_secs(), 30);
         assert_eq!(DNS_CHECK.as_secs(), 5);
     }
 
@@ -834,7 +894,7 @@ mod tests {
     #[test]
     fn check_dns_reasserts_flushes_and_syncs_allow_list() {
         let (s, _fake, dir) = shared("check");
-        let scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 8.8.8.8\n\nresolver #2\n  domain : corp\n  nameserver[0] : 10.8.0.1\n";
+        let scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 8.8.8.8\n\nresolver #2\n  domain : corp\n  nameserver[0] : 10.8.0.1\n\nresolver #3\n  nameserver[0] : 10.9.0.1\n  if_index : 20 (utun4)\n";
         let fake2 = Arc::new(Fake {
             canned: [("scutil --dns".to_string(), scutil.to_string())].into(),
             ..Default::default()
@@ -848,11 +908,12 @@ mod tests {
             sys: Box::new(fake2.clone()),
             ..s
         };
+        *lock(&s.network_dns) = vec!["192.168.1.1".parse().unwrap()];
         s.check_dns(true);
         let c = fake2.calls.lock().unwrap().clone();
-        assert!(c
-            .iter()
-            .any(|c| c.ends_with("-t db_dns_allow -T replace 127.0.0.1 ::1 10.8.0.1")));
+        assert!(c.iter().any(|c| c
+            .ends_with("-t db_dns_allow -T replace 127.0.0.1 ::1 10.8.0.1 10.9.0.1 192.168.1.1")));
+        assert!(s.status().problems.iter().any(|m| m.contains("VPN activa")));
         assert!(c
             .iter()
             .any(|c| c == "networksetup -setdnsservers Wi-Fi 127.0.0.1"));
@@ -897,24 +958,41 @@ mod tests {
                 .filter(|c| c.starts_with(p))
                 .count()
         };
-        s.sync_browsers();
+        s.sync_browsers(false);
         assert_eq!(count("defaults write"), 0, "off: no policies");
         s.handle(Request::SetProtection {
             on: true,
             mode: Mode::Suave,
         });
-        s.sync_browsers();
+        s.sync_browsers(false);
         let writes = count("defaults write");
         assert!(writes > 0);
         assert_eq!(lock(&s.inner).dstate.browser_keys.len(), writes);
-        s.sync_browsers();
+        s.sync_browsers(false);
         assert_eq!(count("defaults write"), writes, "not re-applied while on");
+        s.sync_browsers(true);
+        assert_eq!(
+            count("defaults write"),
+            2 * writes,
+            "periodic re-check rewrites absent keys"
+        );
+        assert_eq!(
+            lock(&s.inner).dstate.browser_keys.len(),
+            writes,
+            "no duplicates"
+        );
         s.handle(Request::SetProtection {
             on: false,
             mode: Mode::Suave,
         });
-        s.sync_browsers();
+        s.sync_browsers(false);
         assert_eq!(count("defaults delete"), writes);
+        s.sync_browsers(true);
+        assert_eq!(
+            count("defaults write"),
+            2 * writes,
+            "re-check does nothing while off"
+        );
         assert!(lock(&s.inner).dstate.browser_keys.is_empty());
         assert!(s.status().problems.is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -932,7 +1010,8 @@ mod tests {
             on: true,
             mode: Mode::Suave,
         });
-        s.sync_browsers();
+        s.sync_browsers(false);
+        assert!(!s.status().problems.iter().any(|m| m.contains("existente")));
         assert!(s
             .status()
             .problems
