@@ -1,7 +1,8 @@
-//! Trusted time. The wall clock is read once at start-up (and only as a lower
-//! bound); afterwards time advances with the monotonic clock, re-anchored to
-//! the HTTPS `Date` header (TLS-authenticated) when reachable. Changing the Mac's date therefore can't complete a
-//! Total deactivation, finish an unlock wait or reset the daily counters.
+//! Trusted time. It starts from the last persisted trusted time (the wall
+//! clock is used only on a fresh install), advances with the monotonic clock
+//! and is re-anchored to the HTTPS `Date` header (TLS-authenticated) when
+//! reachable. Changing the Mac's date therefore can't complete a Total
+//! deactivation, finish an unlock wait or reset the daily counters.
 
 use crate::enforce::System;
 use crate::rules::Clock;

@@ -34,48 +34,40 @@ pub const FIREFOX: &str = "org.mozilla.firefox";
 /// (policy domain path, key) we wrote.
 pub type Written = Vec<(String, String)>;
 
-/// Our policies per domain: (key, value, `defaults write` arguments).
-/// (key, value, `defaults write` arguments).
-type Policy = (&'static str, Value, &'static [&'static str]);
-
-fn policies() -> Vec<(String, Vec<Policy>)> {
+/// Our policies per domain: (key, value). The value is written as JSON
+/// (`plutil -insert <key> -json <value>`), so each policy is spelled once.
+fn policies() -> Vec<(String, Vec<(&'static str, Value)>)> {
     let mut v: Vec<_> = CHROMIUM
         .iter()
         .map(|b| {
             (
                 format!("{MANAGED_DIR}/{b}"),
-                vec![("DnsOverHttpsMode", json!("off"), &["-string", "off"][..])],
+                vec![("DnsOverHttpsMode", json!("off"))],
             )
         })
         .collect();
     v.push((
         format!("{MANAGED_DIR}/{FIREFOX}"),
         vec![
-            (
-                "EnterprisePoliciesEnabled",
-                json!(true),
-                &["-bool", "true"][..],
-            ),
-            (
-                "DNSOverHTTPS",
-                json!({"Enabled": false, "Locked": true}),
-                &[
-                    "-dict", "Enabled", "-bool", "false", "Locked", "-bool", "true",
-                ][..],
-            ),
+            ("EnterprisePoliciesEnabled", json!(true)),
+            ("DNSOverHTTPS", json!({"Enabled": false, "Locked": true})),
         ],
     ));
     v
 }
 
-/// Reads a whole policy plist in one go (`plutil` → JSON). Missing or
-/// unreadable files read as empty.
-fn read_domain(sys: &dyn System, domain: &str) -> Map<String, Value> {
-    let file = format!("{domain}.plist");
-    sys.query("plutil", &["-convert", "json", "-o", "-", &file])
+/// Contents of a policy plist: `Ok(None)` if the file doesn't exist,
+/// `Err(())` if it exists but can't be read as JSON (e.g. it holds
+/// <date>/<data> values) — then we must not touch it.
+fn read_domain(sys: &dyn System, file: &str) -> Result<Option<Map<String, Value>>, ()> {
+    if !sys.query("test", &["-e", file]).is_some_and(|o| o.ok) {
+        return Ok(None);
+    }
+    sys.query("plutil", &["-convert", "json", "-o", "-", file])
         .filter(|o| o.ok)
         .and_then(|o| serde_json::from_str(&o.stdout).ok())
-        .unwrap_or_default()
+        .map(Some)
+        .ok_or(())
 }
 
 /// Result of [`apply`].
@@ -85,7 +77,7 @@ pub struct Applied {
     pub ok: bool,
     /// Keys we wrote (they were absent).
     pub written: Written,
-    /// Keys that exist with a different value (left untouched).
+    /// Keys that exist with a different value, or unreadable files (left untouched).
     pub conflicts: usize,
 }
 
@@ -98,15 +90,32 @@ pub fn apply(sys: &dyn System) -> Applied {
         ..Default::default()
     };
     for (domain, keys) in policies() {
-        let current = read_domain(sys, &domain);
-        for (key, value, args) in keys {
+        let file = format!("{domain}.plist");
+        let current = match read_domain(sys, &file) {
+            Err(()) => {
+                out.conflicts += 1;
+                continue;
+            }
+            Ok(Some(map)) => map,
+            Ok(None) => {
+                if !sys
+                    .exec("plutil", &["-create", "xml1", &file])
+                    .is_some_and(|o| o.ok)
+                {
+                    out.ok = false;
+                    continue;
+                }
+                Map::new()
+            }
+        };
+        for (key, value) in keys {
             match current.get(key) {
                 Some(v) if *v == value => {}
                 Some(_) => out.conflicts += 1,
                 None => {
-                    let mut a = vec!["write", domain.as_str(), key];
-                    a.extend_from_slice(args);
-                    if sys.exec("defaults", &a).is_some_and(|o| o.ok) {
+                    let json = value.to_string();
+                    let args = ["-insert", key, "-json", json.as_str(), file.as_str()];
+                    if sys.exec("plutil", &args).is_some_and(|o| o.ok) {
                         out.written.push((domain.clone(), key.to_string()));
                     } else {
                         out.ok = false;
@@ -115,14 +124,26 @@ pub fn apply(sys: &dyn System) -> Applied {
             }
         }
     }
+    if !out.written.is_empty() {
+        reload_prefs(sys);
+    }
     out
 }
 
 /// Removes exactly the keys we wrote.
 pub fn remove(sys: &dyn System, written: &[(String, String)]) {
     for (domain, key) in written {
-        sys.exec("defaults", &["delete", domain, key]);
+        sys.exec("plutil", &["-remove", key, &format!("{domain}.plist")]);
     }
+    if !written.is_empty() {
+        reload_prefs(sys);
+    }
+}
+
+/// `plutil` edits the files directly, bypassing the preferences cache; restarting
+/// `cfprefsd` (launchd relaunches it) makes running browsers see the change.
+fn reload_prefs(sys: &dyn System) {
+    sys.exec("killall", &["cfprefsd"]);
 }
 
 #[cfg(test)]
@@ -133,7 +154,10 @@ mod tests {
     const CHROME: &str = "/Library/Managed Preferences/com.google.Chrome";
     const FF: &str = "/Library/Managed Preferences/org.mozilla.firefox";
 
+    /// An existing plist whose JSON conversion yields `json`.
     fn plist(f: &mut Fake, domain: &str, json: &str) {
+        f.canned
+            .insert(format!("test -e {domain}.plist"), String::new());
         f.canned.insert(
             format!("plutil -convert json -o - {domain}.plist"),
             json.to_string(),
@@ -141,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_only_absent_keys() {
+    fn writes_only_absent_keys_from_their_json_values() {
         let f = Fake::default();
         let a = apply(&f);
         assert!(a.ok);
@@ -149,19 +173,50 @@ mod tests {
         assert_eq!(a.written.len(), CHROMIUM.len() + 2);
         let calls = f.calls.lock().unwrap().clone();
         assert_eq!(calls[0], "mkdir -p /Library/Managed Preferences");
+        assert!(calls.contains(&format!("plutil -create xml1 {CHROME}.plist")));
         assert!(calls.contains(&format!(
-            "defaults write {CHROME} DnsOverHttpsMode -string off"
+            "plutil -insert DnsOverHttpsMode -json \"off\" {CHROME}.plist"
         )));
         assert!(calls.contains(&format!(
-            "defaults write {FF} EnterprisePoliciesEnabled -bool true"
+            "plutil -insert EnterprisePoliciesEnabled -json true {FF}.plist"
         )));
         assert!(calls.contains(&format!(
-            "defaults write {FF} DNSOverHTTPS -dict Enabled -bool false Locked -bool true"
+            "plutil -insert DNSOverHTTPS -json {{\"Enabled\":false,\"Locked\":true}} {FF}.plist"
         )));
+        assert_eq!(calls.last().unwrap(), "killall cfprefsd");
+        let before = calls.len();
         remove(&f, &a.written);
         let calls = f.calls.lock().unwrap().clone();
-        assert!(calls.contains(&format!("defaults delete {CHROME} DnsOverHttpsMode")));
-        assert!(calls.contains(&format!("defaults delete {FF} EnterprisePoliciesEnabled")));
+        assert!(calls.contains(&format!("plutil -remove DnsOverHttpsMode {CHROME}.plist")));
+        assert!(calls.contains(&format!(
+            "plutil -remove EnterprisePoliciesEnabled {FF}.plist"
+        )));
+        assert_eq!(calls.last().unwrap(), "killall cfprefsd");
+        assert!(calls.len() > before + 1);
+    }
+
+    #[test]
+    fn nothing_changed_means_no_prefs_reload() {
+        let f = Fake::default();
+        remove(&f, &[]);
+        assert!(f.calls.lock().unwrap().is_empty());
+        let mut f = Fake::default();
+        let all_set: Map<String, Value> = policies()
+            .into_iter()
+            .flat_map(|(_, keys)| keys)
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        for (domain, _) in policies() {
+            plist(&mut f, &domain, &Value::Object(all_set.clone()).to_string());
+        }
+        let a = apply(&f);
+        assert!(a.written.is_empty() && a.conflicts == 0);
+        assert!(!f
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("cfprefsd")));
     }
 
     #[test]
@@ -171,6 +226,11 @@ mod tests {
         let a = apply(&f);
         assert_eq!(a.conflicts, 0);
         assert_eq!(a.written.len(), CHROMIUM.len() + 1);
+        assert!(!f
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&format!("plutil -create xml1 {CHROME}.plist")));
     }
 
     #[test]
@@ -194,18 +254,41 @@ mod tests {
         );
         assert_eq!(a.written.len(), CHROMIUM.len() - 2);
         let calls = f.calls.lock().unwrap().clone();
-        assert!(!calls.iter().any(|c| c.contains("com.google.Chrome ")));
+        assert!(!calls.iter().any(|c| c.contains("com.google.Chrome.plist")));
         assert!(!calls.iter().any(|c| c.contains("com.brave.Browser")));
         assert!(!calls.iter().any(|c| c.contains("org.mozilla.firefox")));
     }
 
     #[test]
-    fn failures_and_unreadable_files() {
-        let mut bad = Fake {
-            fail_cmds: vec!["defaults".into()],
+    fn unreadable_existing_plist_is_never_touched() {
+        // e.g. an MDM plist with <date>/<data> values that JSON can't express.
+        let mut f = Fake::default();
+        plist(&mut f, CHROME, "not json");
+        let a = apply(&f);
+        assert_eq!(a.conflicts, 1);
+        assert!(!f
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("com.google.Chrome.plist")));
+        // Same when plutil itself fails on an existing file.
+        let mut f = Fake {
+            fail_cmds: vec!["plutil".into()],
             ..Default::default()
         };
-        plist(&mut bad, CHROME, "not json");
+        plist(&mut f, CHROME, r#"{"DnsOverHttpsMode":"off"}"#);
+        let a = apply(&f);
+        assert_eq!(a.conflicts, 1);
+        assert!(!a.ok && a.written.is_empty(), "other files: create fails");
+    }
+
+    #[test]
+    fn write_failures_are_reported() {
+        let bad = Fake {
+            fail_cmds: vec!["plutil".into()],
+            ..Default::default()
+        };
         let a = apply(&bad);
         assert!(!a.ok && a.written.is_empty());
         let bad = Fake {
@@ -213,12 +296,5 @@ mod tests {
             ..Default::default()
         };
         assert!(!apply(&bad).ok);
-        // A plist that plutil can't read (failed command) counts as empty.
-        let mut f = Fake {
-            fail_cmds: vec!["plutil".into()],
-            ..Default::default()
-        };
-        plist(&mut f, CHROME, r#"{"DnsOverHttpsMode":"secure"}"#);
-        assert_eq!(apply(&f).conflicts, 0);
     }
 }

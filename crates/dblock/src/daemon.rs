@@ -295,12 +295,13 @@ impl Shared {
             return;
         };
         let r = dnsconfig::parse_scutil_dns(&out.stdout);
-        self.set_failure(|f| f.vpn = !r.tunnel.is_empty());
+        let tunnel = dnsconfig::tunnel_routed(&*self.sys, &r.tunnel);
+        self.set_failure(|f| f.vpn = !tunnel.is_empty());
         if guard {
             // Domain-scoped (split-DNS), full-tunnel VPN and the network's own
             // (captive portal) resolvers stay reachable for mDNSResponder.
             let mut want: Vec<IpAddr> = r.supplemental.clone();
-            want.extend(&r.tunnel);
+            want.extend(&tunnel);
             want.extend(lock(&self.network_dns).iter());
             let mut allow = lock(&self.dns_allow);
             if *allow != want {
@@ -794,6 +795,10 @@ mod tests {
         let (s, _fake, dir) = shared("browsers-conflict");
         let mut f = Fake::default();
         f.canned.insert(
+            "test -e /Library/Managed Preferences/com.google.Chrome.plist".into(),
+            String::new(),
+        );
+        f.canned.insert(
             "plutil -convert json -o - /Library/Managed Preferences/com.google.Chrome.plist".into(),
             r#"{"DnsOverHttpsMode":"secure"}"#.into(),
         );
@@ -835,7 +840,9 @@ mod tests {
         assert!(st.pf_token.is_none() && !st.dns.overridden);
         let c = f.calls.lock().unwrap().clone();
         assert!(c.contains(&"pfctl -X 9".to_string()));
-        assert!(c.contains(&"defaults delete /L/M/com.google.Chrome DnsOverHttpsMode".to_string()));
+        assert!(
+            c.contains(&"plutil -remove DnsOverHttpsMode /L/M/com.google.Chrome.plist".to_string())
+        );
         assert!(st.browser_keys.is_empty());
         assert_eq!(
             f.files.lock().unwrap()[&hosts.display().to_string()],
@@ -896,7 +903,14 @@ mod tests {
         let (s, _fake, dir) = shared("check");
         let scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 8.8.8.8\n\nresolver #2\n  domain : corp\n  nameserver[0] : 10.8.0.1\n\nresolver #3\n  nameserver[0] : 10.9.0.1\n  if_index : 20 (utun4)\n";
         let fake2 = Arc::new(Fake {
-            canned: [("scutil --dns".to_string(), scutil.to_string())].into(),
+            canned: [
+                ("scutil --dns".to_string(), scutil.to_string()),
+                (
+                    "route -n get 10.9.0.1".to_string(),
+                    "  interface: utun4\n".to_string(),
+                ),
+            ]
+            .into(),
             ..Default::default()
         });
         fake2
@@ -959,20 +973,20 @@ mod tests {
                 .count()
         };
         s.sync_browsers(false);
-        assert_eq!(count("defaults write"), 0, "off: no policies");
+        assert_eq!(count("plutil -insert"), 0, "off: no policies");
         s.handle(Request::SetProtection {
             on: true,
             mode: Mode::Suave,
         });
         s.sync_browsers(false);
-        let writes = count("defaults write");
+        let writes = count("plutil -insert");
         assert!(writes > 0);
         assert_eq!(lock(&s.inner).dstate.browser_keys.len(), writes);
         s.sync_browsers(false);
-        assert_eq!(count("defaults write"), writes, "not re-applied while on");
+        assert_eq!(count("plutil -insert"), writes, "not re-applied while on");
         s.sync_browsers(true);
         assert_eq!(
-            count("defaults write"),
+            count("plutil -insert"),
             2 * writes,
             "periodic re-check rewrites absent keys"
         );
@@ -986,10 +1000,10 @@ mod tests {
             mode: Mode::Suave,
         });
         s.sync_browsers(false);
-        assert_eq!(count("defaults delete"), writes);
+        assert_eq!(count("plutil -remove"), writes);
         s.sync_browsers(true);
         assert_eq!(
-            count("defaults write"),
+            count("plutil -insert"),
             2 * writes,
             "re-check does nothing while off"
         );
@@ -999,7 +1013,7 @@ mod tests {
 
         let (s, _fake, dir) = shared("browsers-fail");
         let failing = Arc::new(Fake {
-            fail_cmds: vec!["defaults".into()],
+            fail_cmds: vec!["plutil".into()],
             ..Default::default()
         });
         let s = Shared {
