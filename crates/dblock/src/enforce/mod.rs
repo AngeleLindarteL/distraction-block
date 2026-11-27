@@ -1,6 +1,7 @@
 //! OS side effects behind one seam ([`System`]): DNS settings, pf and /etc/hosts.
 //! The real implementation runs commands; [`DryRun`] (dev mode) only logs them.
 
+pub mod browsers;
 pub mod dnsconfig;
 pub mod hosts;
 pub mod pf;
@@ -15,8 +16,6 @@ pub struct Output {
 }
 
 pub trait System: Send + Sync {
-    /// Whether changes really reach the OS.
-    fn is_live(&self) -> bool;
     /// Runs a read-only command.
     fn query(&self, cmd: &str, args: &[&str]) -> Option<Output>;
     /// Runs a command that changes the system.
@@ -43,9 +42,6 @@ fn run(cmd: &str, args: &[&str]) -> Option<Output> {
 }
 
 impl System for MacSystem {
-    fn is_live(&self) -> bool {
-        true
-    }
     fn query(&self, cmd: &str, args: &[&str]) -> Option<Output> {
         run(cmd, args)
     }
@@ -65,9 +61,6 @@ impl System for MacSystem {
 pub struct DryRun;
 
 impl System for DryRun {
-    fn is_live(&self) -> bool {
-        false
-    }
     fn query(&self, _cmd: &str, _args: &[&str]) -> Option<Output> {
         None
     }
@@ -102,14 +95,21 @@ pub mod fake {
         pub calls: Mutex<Vec<String>>,
         pub dns: Mutex<BTreeMap<String, Vec<String>>>,
         pub files: Mutex<BTreeMap<String, Vec<u8>>>,
-        pub reject_pf_containing: Option<String>,
+        /// Commands that report failure.
+        pub fail_cmds: Vec<String>,
+        /// Canned stdout for read-only commands, keyed by "cmd arg1 arg2".
+        pub canned: BTreeMap<String, String>,
     }
 
     impl System for Fake {
-        fn is_live(&self) -> bool {
-            true
-        }
         fn query(&self, cmd: &str, args: &[&str]) -> Option<Output> {
+            if let Some(out) = self.canned.get(&format!("{cmd} {}", args.join(" "))) {
+                return Some(Output {
+                    ok: true,
+                    stdout: out.clone(),
+                    stderr: String::new(),
+                });
+            }
             let dns = self.dns.lock().unwrap();
             let stdout = match (cmd, args) {
                 ("networksetup", ["-listallnetworkservices"]) => {
@@ -149,24 +149,8 @@ pub mod fake {
                 };
                 self.dns.lock().unwrap().insert(svc.to_string(), v);
             }
-            let mut ok = true;
+            let ok = !self.fail_cmds.iter().any(|c| c == cmd);
             let mut stderr = String::new();
-            if cmd == "pfctl" && args.contains(&"-f") {
-                if let Some(bad) = &self.reject_pf_containing {
-                    let p = args[args.len() - 1];
-                    let txt = String::from_utf8_lossy(
-                        self.files
-                            .lock()
-                            .unwrap()
-                            .get(p)
-                            .cloned()
-                            .unwrap_or_default()
-                            .as_slice(),
-                    )
-                    .into_owned();
-                    ok = !txt.contains(bad.as_str());
-                }
-            }
             if cmd == "pfctl" && args == ["-E"] {
                 stderr = "pf enabled\nToken : 424242\n".into();
             }
@@ -182,6 +166,19 @@ pub mod fake {
                 .unwrap()
                 .insert(path.display().to_string(), data.to_vec());
             Ok(())
+        }
+    }
+
+    /// Lets a test keep a handle on the fake it gave to the daemon.
+    impl System for std::sync::Arc<Fake> {
+        fn query(&self, cmd: &str, args: &[&str]) -> Option<Output> {
+            (**self).query(cmd, args)
+        }
+        fn exec(&self, cmd: &str, args: &[&str]) -> Option<Output> {
+            (**self).exec(cmd, args)
+        }
+        fn write_file(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            (**self).write_file(path, data)
         }
     }
 }

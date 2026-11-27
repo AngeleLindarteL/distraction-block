@@ -7,11 +7,12 @@ Distraction Block bloquea las redes sociales en todo el Mac —en cualquier nave
 ## Qué hace
 
 - **Bloqueo en todo el sistema**: Instagram, Facebook, Threads, TikTok, X, Reddit, YouTube, Snapchat, LinkedIn, Pinterest, Twitch, Bluesky, Tumblr y los dominios que añadas tú («Personalizado»).
-- **Tiempo libre diario** por red (0, 5, 10, 15, 30, 45, 60, 90 o 120 min). Con 0, la red está siempre bloqueada (valor por defecto). Un minuto cuenta como usado si hubo actividad de esa red durante ese minuto.
+- **Tiempo libre diario** por red, de 0 a 240 min en pasos de 5 (el rango lo define el servicio y la app lo muestra). Con 0, la red está siempre bloqueada (valor por defecto). Un minuto cuenta como usado si hubo actividad DNS de esa red durante ese minuto: es una medida aproximada.
+- **La hora no se puede trucar**: el servicio usa una hora de confianza (SNTP de `time.apple.com` / `time.google.com`, o la última hora conocida) que avanza con un reloj monótono que sigue contando en reposo. Cambiar la fecha o la zona horaria del Mac no acaba esperas, no completa la desactivación de 24 h ni reinicia los contadores del día (un día nuevo empieza como mucho una vez cada 20 h).
 - **Dos modos de protección** (se eligen con la protección desactivada):
   - **Suave**: un interruptor que activas y desactivas al instante. Sin desbloqueos con espera.
-  - **Total**: activarla es inmediato; desactivarla exige solicitarlo y esperar **24 horas** (se puede cancelar). Mientras está activa puedes pedir desbloqueos por red con **espera creciente** («latencia de desbloqueo»): esperas y luego tienes el mismo tiempo de uso; cada desbloqueo del día alarga el siguiente (5 → 15 → 30 → 60 min y después se duplica). Una espera a la vez; cancelarla no cuesta nada.
-- **Reglas bloqueadas mientras protege**: con la protección activa (en cualquier modo, incluida la espera de 24 h) no se pueden cambiar redes, límites, dominios, la escalera ni el modo. El tema sí.
+  - **Total**: activarla es inmediato (la app pide confirmación); desactivarla exige solicitarlo y esperar **24 horas** (se puede cancelar). Mientras está activa puedes pedir desbloqueos por red con **espera creciente** («latencia de desbloqueo»): esperas y luego tienes el mismo tiempo de uso; cada desbloqueo del día alarga el siguiente (5 → 15 → 30 → 60 min y después se duplica). Una espera a la vez; cancelarla no cuesta nada.
+- **Reglas bloqueadas mientras protege**: con la protección activa (en cualquier modo, incluida la espera de 24 h) el servicio rechaza cambios de redes, límites, dominios, escalera y modo. El tema sí se puede cambiar.
 - Con la protección **desactivada** no se bloquea nada, pero el uso se sigue midiendo. Tras instalar, empieza desactivada en modo Suave para que configures tus reglas.
 - **Historial** de 7 y 30 días con el tiempo por red y los intentos bloqueados (se guardan 90 días).
 
@@ -35,7 +36,7 @@ sudo ./scripts/install.sh            # compila dblockd y lo instala como servici
 ./scripts/package.sh                 # genera el instalador target/pkg/DistractionBlock-x.y.z.pkg
 ```
 
-La app también ofrece un botón **Instalar servicio** si no detecta el servicio (pide tu contraseña de administrador).
+La app ofrece **Instalar servicio** si no lo encuentra y **Ajustes → Servicio → Desinstalar** (solo con la protección desactivada); ambos piden tu contraseña de administrador.
 
 ## Desinstalar
 
@@ -44,17 +45,21 @@ sudo ./scripts/uninstall.sh                 # o, sin el código fuente:
 sudo "/Applications/Distraction Block.app/Contents/Resources/service.sh" uninstall
 ```
 
-Detiene el servicio (que restaura los DNS originales, el cortafuegos y `/etc/hosts`), borra sus archivos y, como red de seguridad, vuelve a restaurar los DNS guardados, elimina el ancla pf y la sección de `/etc/hosts` y vacía la caché DNS. Usa `--keep-data` para conservar ajustes e historial. Después, arrastra la app a la papelera.
+Detiene el servicio (que al pararse restaura DNS, cortafuegos, `/etc/hosts` y políticas de navegador) y, como red de seguridad, ejecuta `dblockd --restore`, que deshace con el mismo código lo que el estado guardado dice que se cambió (nunca toca un DNS que no configuró). Luego borra sus archivos. Usa `--keep-data` para conservar ajustes e historial. Después, arrastra la app a la papelera.
 
 ## Cómo funciona
 
 Todo lo hace `dblockd`, un daemon de root (LaunchDaemon `com.distractionblock.dblockd`, registro en `/Library/Logs/DistractionBlock/dblockd.log`):
 
-1. **Sumidero DNS local**: escucha en `127.0.0.1:53` y `[::1]:53`. Solo cuando ya escucha, apunta el DNS de cada servicio de red a `127.0.0.1` (guardando antes los originales, también para sobrevivir a un cierre inesperado) y lo reafirma cada 30 s. Las consultas normales se reenvían sin cambios a los servidores originales (o al DNS de DHCP) más 1.1.1.1 y 9.9.9.9. Las redes bloqueadas reciben `0.0.0.0` / `::` (y una respuesta vacía para HTTPS/SVCB). Las redes permitidas se reenvían con TTL máximo de 30 s para poder medir el uso.
-2. **Anti-evasión**: NXDOMAIN para `use-application-dns.net` (Firefox desactiva su DoH) y `mask.icloud.com` (iCloud Private Relay), y bloqueo de los servidores DNS-over-HTTPS conocidos.
-3. **Cortafuegos pf** (ancla `com.apple/distractionblock`, sin tocar `/etc/pf.conf`): bloquea las IP vistas para dominios con IP propias (Meta, X, `googlevideo.com`, CDN de TikTok) cuando su red se bloquea —cortando también las sesiones abiertas—, DoH/DoT hacia resolutores públicos y el DNS directo que no pase por el filtro.
-4. **/etc/hosts**: una sección gestionada con los dominios bloqueados, como capa adicional.
-5. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba.
+1. **Sumidero DNS local**: escucha en `127.0.0.1:53` y `[::1]:53`. Solo cuando ya escucha, apunta el DNS de cada servicio de red a `127.0.0.1` (guardando antes los originales, también para sobrevivir a un cierre inesperado) y lo reafirma cada 30 s. Las consultas normales se reenvían sin cambios a los servidores del servicio de red principal (los manuales que tenía antes, luego los de DHCP) y, al final, 1.1.1.1 y 9.9.9.9. Las redes bloqueadas reciben `0.0.0.0` / `::` (y una respuesta vacía para HTTPS/SVCB). Las redes permitidas se reenvían con TTL máximo de 30 s para poder medir el uso.
+2. **Anti-evasión**: NXDOMAIN para `use-application-dns.net` (Firefox desactiva su DoH) y `mask.icloud.com` (iCloud Private Relay), bloqueo de los servidores DNS-over-HTTPS conocidos y políticas de sistema que desactivan el DoH de Chrome, Brave y Edge (`DnsOverHttpsMode = off` en `/Library/Managed Preferences`) y de Firefox (`DNSOverHTTPS` bloqueado en `/Library/Preferences/org.mozilla.firefox`). Se retiran al parar.
+3. **Cortafuegos pf** (ancla `com.apple/distractionblock`, sin tocar `/etc/pf.conf`):
+   - tabla permanente `<db_blocked>`: IP de dominios con IP propias (Meta, X, `googlevideo.com`, CDN de TikTok) mientras su red está bloqueada;
+   - tabla transitoria `<db_cut>`: al bloquearse una red, durante 60 s se rechazan las IP vistas para sus demás dominios en los últimos 10 min, para cortar conexiones ya abiertas. **Riesgo**: si otra web comparte esa IP (CDN), puede fallar durante esos 60 s;
+   - DoH (443/853) hacia resolutores públicos y DNS-over-TLS (853).
+   Las IP se reaprenden tras reiniciar (no se guardan) y se olvidan al cambiar de día salvo las que mantienen un bloqueo.
+4. **/etc/hosts**: una sección gestionada con los dominios bloqueados y sus prefijos habituales (`www.`, `m.`, `mobile.`, `old.`, `new.`, `mbasic.`, `music.`). Si el archivo no se puede leer, no se toca.
+5. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba. Los fallos de cualquier capa (puerto 53 ocupado, `networksetup`, pf, `/etc/hosts`, políticas) se muestran en la app.
 
 La app (Tauri 2) solo habla con el daemon por un socket Unix (`/var/run/dblockd.sock`) usando JSON por líneas.
 
@@ -65,9 +70,11 @@ crates/dblock/        biblioteca única + binario dblockd
   src/catalog.rs      redes y dominios, coincidencia de subdominios
   src/settings.rs     ajustes (redes, límites, escalera, dominios)
   src/rules.rs        máquina de estados pura (protección, límites, escalera, medianoche)
+  src/clock.rs        hora de confianza (SNTP + reloj monótono)
+  src/ips.rs          IP vistas por dominio (tabla permanente y corte transitorio)
   src/ipc.rs          protocolo y cliente IPC
   src/dns.rs          servidor DNS (hickory-proto)
-  src/enforce/        efectos en el sistema tras el trait System (dnsconfig, pf, hosts)
+  src/enforce/        efectos en el sistema tras el trait System (dnsconfig, pf, hosts, browsers)
   src/storage.rs      persistencia atómica en JSON
   src/daemon.rs       ejecución del daemon
   tests/              regresión y extremo a extremo (daemon real + DNS falso)

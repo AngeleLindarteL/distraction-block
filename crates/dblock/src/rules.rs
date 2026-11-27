@@ -1,12 +1,14 @@
 //! Pure rule engine (state machine): protection modes, limits, usage tracking,
 //! escalating unlocks and day rollover. No I/O; time is always injected through [`Clock`].
 
-use crate::catalog::{builtin_networks, custom_network, DomainIndex, Network};
-use crate::ipc::{
-    DaemonMode, DayNetUsage, HistoryDay, HistoryResponse, Mode, NetState, NetworkStatus,
-    Protection, Status,
+use crate::catalog::{
+    builtin_networks, custom_network, ink_color, tile_color, DomainIndex, Network,
+    CUSTOM_NETWORK_ID,
 };
-use crate::settings::{ladder_step, Settings};
+use crate::ipc::{
+    DayNetUsage, EngineView, HistoryDay, HistoryResponse, Mode, NetState, NetworkStatus, Protection,
+};
+use crate::settings::{ladder_step, Settings, LIMIT_MAX_MIN, LIMIT_STEP_MIN};
 use chrono::{Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,25 +18,32 @@ pub const HISTORY_DAYS: u64 = 90;
 pub const DEACTIVATION_SECS: i64 = 24 * 3600;
 /// Repeated blocked queries for the same network within this window count once.
 pub const ATTEMPT_DEBOUNCE_SECS: i64 = 30;
+/// A new day starts at most once per this many seconds of trusted time, so
+/// hopping time zones can't reset the daily counters.
+pub const MIN_DAY_SECS: i64 = 20 * 3600;
 
-/// Injected time: unix seconds plus the local calendar date at that instant.
+/// Injected (trusted) time: unix seconds, the local calendar date at that
+/// instant and the unix time of that date's local midnight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Clock {
     pub ts: i64,
     pub date: NaiveDate,
+    pub day_start: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Override {
     Waiting { until: i64, grant_min: u32 },
-    Unlocked { until: i64 },
+    Unlocked { until: i64, grant_min: u32 },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineState {
     pub day: Option<NaiveDate>,
+    /// Local midnight (unix) that started `day`; guards against TZ hopping.
+    pub day_start: Option<i64>,
     pub unlocks_today: u32,
     pub overrides: BTreeMap<String, Override>,
     pub last_minute: BTreeMap<String, i64>,
@@ -50,9 +59,9 @@ pub type History = BTreeMap<NaiveDate, BTreeMap<String, DayNetUsage>>;
 pub enum Verdict {
     /// Not a social domain: forward unchanged.
     Forward,
-    /// Social domain currently allowed: forward, cap TTLs. `record_ips_for` is
-    /// the catalog domain whose answer IPs may later go into the pf table.
-    ForwardSocial { record_ips_for: Option<String> },
+    /// Social domain currently allowed: forward, cap TTLs and remember the
+    /// answer IPs for `domain` (the matched catalog domain).
+    ForwardSocial { domain: String, dedicated: bool },
     /// Sinkhole.
     Block,
 }
@@ -95,6 +104,11 @@ impl Engine {
         self.networks = nets;
     }
 
+    /// The engine's current day (may lag the calendar by the TZ guard).
+    fn today(&self, clock: &Clock) -> NaiveDate {
+        self.state.day.unwrap_or(clock.date)
+    }
+
     fn usage(&self, date: NaiveDate, id: &str) -> DayNetUsage {
         self.history
             .get(&date)
@@ -113,27 +127,37 @@ impl Engine {
 
     /// Handles a change of local day. Returns true if a rollover happened.
     pub fn ensure_day(&mut self, clock: &Clock) -> bool {
-        match self.state.day {
-            Some(d) if d == clock.date => false,
-            prev => {
-                self.state.day = Some(clock.date);
-                if prev.is_some() {
-                    self.state.unlocks_today = 0;
-                    self.state.last_minute.clear();
-                    self.state.last_attempt.clear();
-                }
-                if let Some(cutoff) = clock.date.checked_sub_days(Days::new(HISTORY_DAYS)) {
-                    self.history.retain(|d, _| *d > cutoff);
-                }
-                true
+        if self.state.day == Some(clock.date) {
+            return false;
+        }
+        if let (Some(_), Some(start)) = (self.state.day, self.state.day_start) {
+            if clock.ts - start < MIN_DAY_SECS {
+                return false;
             }
         }
+        let first = self.state.day.is_none();
+        self.state.day = Some(clock.date);
+        self.state.day_start = Some(clock.day_start);
+        if !first {
+            self.state.unlocks_today = 0;
+            self.state.last_minute.clear();
+            self.state.last_attempt.clear();
+            // A wait is pointless once the network has free minutes again.
+            let settings = &self.settings;
+            self.state.overrides.retain(|id, o| {
+                !matches!(o, Override::Waiting { .. }) || settings.network(id).daily_limit_min == 0
+            });
+        }
+        if let Some(cutoff) = clock.date.checked_sub_days(Days::new(HISTORY_DAYS)) {
+            self.history.retain(|d, _| *d > cutoff);
+        }
+        true
     }
 
     /// Effective state of one network at `clock`.
     pub fn net_state(&self, id: &str, clock: &Clock) -> NetState {
         let ns = self.settings.network(id);
-        let usage = self.usage(clock.date, id).minutes;
+        let usage = self.usage(self.today(clock), id).minutes;
         let remaining = ns.daily_limit_min.saturating_sub(usage);
         if !ns.managed || !self.state.protection.on {
             return NetState::Allowed {
@@ -141,8 +165,11 @@ impl Engine {
             };
         }
         match self.state.overrides.get(id) {
-            Some(Override::Unlocked { until }) if *until > clock.ts => {
-                return NetState::Unlocked { until: *until }
+            Some(Override::Unlocked { until, grant_min }) if *until > clock.ts => {
+                return NetState::Unlocked {
+                    until: *until,
+                    grant_min: *grant_min,
+                }
             }
             Some(Override::Waiting { until, grant_min }) => {
                 return NetState::Waiting {
@@ -182,16 +209,6 @@ impl Engine {
             .collect()
     }
 
-    /// Whether IPs recorded for catalog domain `domain` should be in the pf table.
-    pub fn domain_ip_blocked(&self, domain: &str, clock: &Clock) -> bool {
-        match self.index.lookup(domain) {
-            Some(m) if m.dedicated_ips && m.domain == domain => {
-                self.owners_blocked(&m.owners, clock)
-            }
-            _ => false,
-        }
-    }
-
     /// Classifies a DNS query and records usage / blocked attempts.
     /// Returns the verdict and whether persisted data changed.
     pub fn on_query(&mut self, name: &str, clock: &Clock) -> (Verdict, bool) {
@@ -208,7 +225,8 @@ impl Engine {
                 let last = self.state.last_attempt.get(&id).copied();
                 if last.is_none_or(|t| clock.ts - t >= ATTEMPT_DEBOUNCE_SECS) {
                     self.state.last_attempt.insert(id.clone(), clock.ts);
-                    self.usage_mut(clock.date, &id).blocked_attempts += 1;
+                    let today = self.today(clock);
+                    self.usage_mut(today, &id).blocked_attempts += 1;
                     dirty = true;
                 }
             }
@@ -221,15 +239,16 @@ impl Engine {
                 let minute = clock.ts.div_euclid(self.minute_secs);
                 if self.state.last_minute.get(&id) != Some(&minute) {
                     self.state.last_minute.insert(id.clone(), minute);
-                    self.usage_mut(clock.date, &id).minutes += 1;
+                    let today = self.today(clock);
+                    self.usage_mut(today, &id).minutes += 1;
                     dirty = true;
                 }
             }
         }
-        let record = m.dedicated_ips.then_some(m.domain);
         (
             Verdict::ForwardSocial {
-                record_ips_for: record,
+                domain: m.domain,
+                dedicated: m.dedicated_ips,
             },
             dirty,
         )
@@ -253,6 +272,7 @@ impl Engine {
                 if until <= clock.ts {
                     *ov = Override::Unlocked {
                         until: clock.ts + grant_min as i64 * self.minute_secs,
+                        grant_min,
                     };
                     granted += 1;
                     changed = true;
@@ -263,7 +283,7 @@ impl Engine {
         let before = self.state.overrides.len();
         self.state
             .overrides
-            .retain(|_, ov| !matches!(ov, Override::Unlocked { until } if *until <= clock.ts));
+            .retain(|_, ov| !matches!(ov, Override::Unlocked { until, .. } if *until <= clock.ts));
         changed |= before != self.state.overrides.len();
         changed
     }
@@ -274,8 +294,11 @@ impl Engine {
 
     pub fn request_unlock(&mut self, id: &str, clock: &Clock) -> Result<(), String> {
         self.ensure_day(clock);
-        if !self.networks.iter().any(|n| n.id == id) {
+        let Some(net) = self.networks.iter().find(|n| n.id == id) else {
             return Err("Red desconocida".into());
+        };
+        if net.domains.is_empty() {
+            return Err("Esta red no tiene dominios".into());
         }
         if self.state.protection.mode != Mode::Total {
             return Err("El desbloqueo con espera solo existe en el modo Total".into());
@@ -286,12 +309,7 @@ impl Engine {
             NetState::Unlocked { .. } => return Err("Esta red ya está desbloqueada".into()),
             NetState::Allowed { .. } => return Err("Esta red no está bloqueada".into()),
         }
-        if self
-            .state
-            .overrides
-            .values()
-            .any(|o| matches!(o, Override::Waiting { .. }))
-        {
+        if self.any_waiting() {
             return Err("Solo puede haber una espera a la vez".into());
         }
         let wait = self.next_step_min();
@@ -303,6 +321,13 @@ impl Engine {
             },
         );
         Ok(())
+    }
+
+    fn any_waiting(&self) -> bool {
+        self.state
+            .overrides
+            .values()
+            .any(|o| matches!(o, Override::Waiting { .. }))
     }
 
     /// Cancels the current wait, if any. Does not consume a ladder step.
@@ -337,8 +362,8 @@ impl Engine {
         self.state.overrides.clear();
     }
 
-    /// Turns protection on in `mode`, or off (Suave only). The mode can only
-    /// change while protection is off.
+    /// Turns protection on in `mode`, or off (Suave only). While off, just
+    /// records the chosen mode. The mode can't change while protection is on.
     pub fn set_protection(&mut self, on: bool, mode: Mode) -> Result<(), String> {
         let p = self.state.protection;
         match (p.on, on) {
@@ -359,7 +384,10 @@ impl Engine {
                 self.turn_off();
                 Ok(())
             }
-            (false, false) => Ok(()),
+            (false, false) => {
+                self.state.protection.mode = mode;
+                Ok(())
+            }
         }
     }
 
@@ -380,47 +408,53 @@ impl Engine {
         self.state.protection.deactivation_at.take().is_some()
     }
 
-    pub fn status(
-        &self,
-        clock: &Clock,
-        mode: DaemonMode,
-        dns: bool,
-        pf: bool,
-        hosts: bool,
-    ) -> Status {
+    /// Snapshot of everything the UI needs from the engine.
+    pub fn view(&self, clock: &Clock) -> EngineView {
+        let protection = self.state.protection;
+        let ladder_available = protection.on && protection.mode == Mode::Total;
+        let today = self.today(clock);
+        let waiting = self.any_waiting();
         let networks = self
             .networks
             .iter()
             .map(|n| {
                 let ns = self.settings.network(&n.id);
-                let u = self.usage(clock.date, &n.id);
+                let u = self.usage(today, &n.id);
+                let state = self.net_state(&n.id, clock);
                 NetworkStatus {
                     id: n.id.clone(),
                     name: n.name.clone(),
                     color: n.color.clone(),
                     managed: ns.managed,
-                    state: self.net_state(&n.id, clock),
+                    can_unlock: ladder_available
+                        && !waiting
+                        && !n.domains.is_empty()
+                        && state == NetState::Blocked,
+                    state,
                     usage_today_min: u.minutes,
                     limit_min: ns.daily_limit_min,
                     blocked_attempts_today: u.blocked_attempts,
                     domains: n.domains.clone(),
+                    tile_color: tile_color(n),
+                    ink_color: ink_color(n),
+                    editable_domains: n.id == CUSTOM_NETWORK_ID,
                 }
             })
             .collect();
-        Status {
+        EngineView {
             now: clock.ts,
             networks,
             next_ladder_step_min: self.next_step_min(),
             ladder_preview: (0..(self.state.unlocks_today + 3).max(5))
                 .map(|i| ladder_step(&self.settings.ladder, i))
                 .collect(),
+            ladder_available,
             unlocks_today: self.state.unlocks_today,
-            protection: self.state.protection,
+            protection,
             settings: self.settings.clone(),
-            mode,
-            dns_layer_active: dns,
-            pf_layer_active: pf,
-            hosts_layer_active: hosts,
+            locked_reason: protection.on.then(|| self.locked_reason().to_string()),
+            limit_max_min: LIMIT_MAX_MIN,
+            limit_step_min: LIMIT_STEP_MIN,
         }
     }
 
@@ -428,7 +462,7 @@ impl Engine {
         let days = days.clamp(1, HISTORY_DAYS as u32);
         let out = (0..days)
             .rev()
-            .filter_map(|i| clock.date.checked_sub_days(Days::new(i as u64)))
+            .filter_map(|i| self.today(clock).checked_sub_days(Days::new(i as u64)))
             .map(|d| HistoryDay {
                 date: d.format("%Y-%m-%d").to_string(),
                 networks: self.history.get(&d).cloned().unwrap_or_default(),
@@ -445,8 +479,14 @@ mod tests {
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 3, d).unwrap()
     }
+    /// `ts` seconds into day `d` (day 1 starts at unix 0).
     fn clk(ts: i64, d: u32) -> Clock {
-        Clock { ts, date: day(d) }
+        let day_start = (d as i64 - 1) * 86_400;
+        Clock {
+            ts: day_start + ts,
+            date: day(d),
+            day_start,
+        }
     }
     fn engine_with(f: impl FnOnce(&mut Settings)) -> Engine {
         let mut s = Settings::default();
@@ -506,8 +546,6 @@ mod tests {
         // All blocked => blocked.
         let e3 = engine_with(|_| {});
         assert!(e3.blocked_domains(&c).contains("fbcdn.net"));
-        assert!(e3.domain_ip_blocked("fbcdn.net", &c));
-        assert!(!e3.domain_ip_blocked("youtube.com", &c));
     }
 
     #[test]
@@ -520,7 +558,8 @@ mod tests {
         assert_eq!(
             v,
             Verdict::ForwardSocial {
-                record_ips_for: None
+                domain: "reddit.com".into(),
+                dedicated: false
             }
         );
         e.on_query("www.reddit.com", &clk(base + 30, 1)); // same minute
@@ -554,7 +593,7 @@ mod tests {
     #[test]
     fn ladder_preview_grows_with_unlocks() {
         let mut e = engine_with(|_| {});
-        let st = |e: &Engine| e.status(&clk(0, 1), DaemonMode::Dev, false, false, false);
+        let st = |e: &Engine| e.view(&clk(0, 1));
         assert_eq!(st(&e).ladder_preview, vec![5, 15, 30, 60, 120]);
         e.state.unlocks_today = 3;
         assert_eq!(st(&e).ladder_preview.len(), 6);
@@ -569,13 +608,15 @@ mod tests {
         assert_eq!(
             e.on_query("r1.googlevideo.com", &c).0,
             Verdict::ForwardSocial {
-                record_ips_for: Some("googlevideo.com".into())
+                domain: "googlevideo.com".into(),
+                dedicated: true
             }
         );
         assert_eq!(
             e.on_query("www.youtube.com", &c).0,
             Verdict::ForwardSocial {
-                record_ips_for: None
+                domain: "youtube.com".into(),
+                dedicated: false
             }
         );
     }
@@ -600,7 +641,10 @@ mod tests {
         assert!(e.tick(&clk(t0 + 300, 1)));
         assert_eq!(
             e.net_state("instagram", &clk(t0 + 301, 1)),
-            NetState::Unlocked { until: t0 + 600 }
+            NetState::Unlocked {
+                until: t0 + 600,
+                grant_min: 5
+            }
         );
         assert_eq!(e.state.unlocks_today, 1);
         assert_eq!(e.next_step_min(), 15);
@@ -669,10 +713,10 @@ mod tests {
         e.tick(&clk(400, 1));
         assert_eq!(e.state.unlocks_today, 1);
         // Request a wait that spans midnight.
-        e.request_unlock("tiktok", &clk(600, 1)).unwrap();
+        e.request_unlock("tiktok", &clk(86_000, 1)).unwrap();
 
         // Next day
-        let c2 = clk(1_000, 2);
+        let c2 = clk(100, 2);
         assert!(e.tick(&c2));
         assert_eq!(e.state.unlocks_today, 0);
         assert_eq!(
@@ -686,6 +730,94 @@ mod tests {
         // History kept
         assert_eq!(e.history(2, &c2).days[0].networks["reddit"].minutes, 1);
         assert_eq!(e.history(2, &c2).days.len(), 2);
+    }
+
+    #[test]
+    fn rollover_drops_wait_for_network_with_free_minutes_again() {
+        let mut e = engine_with(|s| s.networks.get_mut("reddit").unwrap().daily_limit_min = 1);
+        e.on_query("reddit.com", &clk(60, 1));
+        e.request_unlock("reddit", &clk(86_000, 1)).unwrap();
+        e.tick(&clk(10, 2));
+        assert!(!e.state.overrides.contains_key("reddit"));
+    }
+
+    #[test]
+    fn tz_hop_cannot_roll_the_day_twice_within_20h() {
+        let mut e = engine_with(|_| {});
+        e.tick(&clk(0, 2)); // day 2 starts at unix 86_400
+        e.request_unlock("instagram", &clk(0, 2)).unwrap();
+        e.tick(&clk(300, 2));
+        assert_eq!(e.state.unlocks_today, 1);
+        // Date jumps to "day 3" only 5 h after day 2 started (time-zone change).
+        let start2 = clk(0, 2).ts;
+        let hop = Clock {
+            ts: start2 + 5 * 3600,
+            date: day(3),
+            day_start: start2 + 4 * 3600,
+        };
+        e.tick(&hop);
+        assert_eq!(e.state.unlocks_today, 1);
+        assert_eq!(e.state.day, Some(day(2)));
+        let almost = Clock {
+            ts: start2 + MIN_DAY_SECS - 1,
+            ..hop
+        };
+        e.tick(&almost);
+        assert_eq!(e.state.day, Some(day(2)));
+        // 20 h after day 2 started it may roll.
+        let later = Clock {
+            ts: start2 + MIN_DAY_SECS,
+            ..hop
+        };
+        e.tick(&later);
+        assert_eq!(e.state.day, Some(day(3)));
+        assert_eq!(e.state.unlocks_today, 0);
+    }
+
+    #[test]
+    fn unlock_needs_domains() {
+        let mut e = engine_with(|_| {});
+        assert_eq!(
+            e.request_unlock("custom", &clk(0, 1)),
+            Err("Esta red no tiene dominios".into())
+        );
+    }
+
+    #[test]
+    fn mode_is_chosen_while_off() {
+        let mut e = engine_with(|_| {});
+        e.state.protection = Protection::default();
+        e.set_protection(false, Mode::Total).unwrap();
+        assert_eq!(e.state.protection.mode, Mode::Total);
+        assert!(!e.state.protection.on);
+    }
+
+    #[test]
+    fn view_exposes_display_and_lock_data() {
+        let mut e = engine_with(|_| {});
+        let v = e.view(&clk(0, 1));
+        let x = v.networks.iter().find(|n| n.id == "x").unwrap();
+        assert_eq!(x.tile_color, "#2a2a2e");
+        assert!(x.can_unlock && !x.editable_domains);
+        let custom = v.networks.iter().find(|n| n.id == "custom").unwrap();
+        assert!(custom.editable_domains && !custom.can_unlock);
+        assert_eq!(
+            v.locked_reason.as_deref(),
+            Some("Solicita la desactivación (24 h) para editar")
+        );
+        assert!(v.ladder_available);
+        assert_eq!((v.limit_max_min, v.limit_step_min), (240, 5));
+        e.request_unlock("instagram", &clk(0, 1)).unwrap();
+        let v = e.view(&clk(1, 1));
+        assert!(
+            v.networks.iter().all(|n| !n.can_unlock),
+            "one wait at a time"
+        );
+        e.state.protection.mode = Mode::Suave;
+        let v = e.view(&clk(1, 1));
+        assert!(!v.ladder_available);
+        e.state.protection = Protection::default();
+        assert_eq!(e.view(&clk(1, 1)).locked_reason, None);
     }
 
     #[test]
@@ -704,15 +836,19 @@ mod tests {
     #[test]
     fn unlocked_survives_midnight_until_expiry() {
         let mut e = engine_with(|_| {});
-        e.request_unlock("instagram", &clk(0, 1)).unwrap();
-        e.tick(&clk(300, 1));
-        e.tick(&clk(310, 2));
+        e.request_unlock("instagram", &clk(86_000, 1)).unwrap();
+        e.tick(&clk(86_300, 1));
+        assert!(e.tick(&clk(10, 2)), "rollover");
+        assert_eq!(e.state.unlocks_today, 0);
         assert_eq!(
-            e.net_state("instagram", &clk(310, 2)),
-            NetState::Unlocked { until: 600 }
+            e.net_state("instagram", &clk(10, 2)),
+            NetState::Unlocked {
+                until: clk(200, 2).ts,
+                grant_min: 5
+            }
         );
-        e.tick(&clk(600, 2));
-        assert_eq!(e.net_state("instagram", &clk(600, 2)), NetState::Blocked);
+        e.tick(&clk(200, 2));
+        assert_eq!(e.net_state("instagram", &clk(200, 2)), NetState::Blocked);
     }
 
     #[test]
@@ -791,9 +927,9 @@ mod tests {
         );
         // Still on (and locked) during the wait.
         assert!(e.update_settings(e.settings.clone()).is_err());
-        e.tick(&clk(100 + DEACTIVATION_SECS - 1, 2));
+        e.tick(&clk(100 + DEACTIVATION_SECS - 1, 1));
         assert!(e.state.protection.on);
-        assert!(e.tick(&clk(100 + DEACTIVATION_SECS, 2)));
+        assert!(e.tick(&clk(100 + DEACTIVATION_SECS, 1)));
         assert!(!e.state.protection.on);
         assert_eq!(e.state.protection.deactivation_at, None);
         assert!(e.state.overrides.is_empty());
@@ -815,11 +951,14 @@ mod tests {
             s.networks.get_mut("reddit").unwrap().daily_limit_min = 30;
         });
         e.on_query("reddit.com", &clk(0, 1));
-        let later = Clock {
-            ts: 100 * 86_400,
-            date: day(1).checked_add_days(Days::new(100)).unwrap(),
+        let after = |n: u64| Clock {
+            ts: n as i64 * 86_400,
+            date: day(1).checked_add_days(Days::new(n)).unwrap(),
+            day_start: n as i64 * 86_400,
         };
-        e.tick(&later);
-        assert!(e.history.is_empty());
+        e.tick(&after(89));
+        assert!(e.history.contains_key(&day(1)), "89 days later: kept");
+        e.tick(&after(90));
+        assert!(e.history.is_empty(), "90 days later: gone");
     }
 }

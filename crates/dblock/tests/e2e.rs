@@ -1,7 +1,7 @@
 //! End-to-end: spawns the real `dblockd --dev` binary against a fake local
 //! upstream DNS server, then drives it over real UDP/TCP DNS and Unix-socket IPC.
 
-use dblock::ipc::{request, Mode, NetState, Request, Response, Status};
+use dblock::ipc::{request, EngineView, Mode, NetState, Request, Response};
 use dblock::settings::Settings;
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 const UPSTREAM_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
-/// Fake upstream: answers every A query with 203.0.113.7 (TTL 300).
-fn answer(raw: &[u8]) -> Option<Vec<u8>> {
+/// Fake upstream: answers every A query with 203.0.113.7 (TTL 300). Names
+/// starting with "big." come back truncated over UDP (forcing a TCP retry).
+fn answer(raw: &[u8], tcp: bool) -> Option<Vec<u8>> {
     let q = Message::from_vec(raw).ok()?;
     let mut r = Message::new();
     r.set_id(q.id());
@@ -24,6 +25,10 @@ fn answer(raw: &[u8]) -> Option<Vec<u8>> {
     r.set_recursion_available(true);
     for query in q.queries() {
         r.add_query(query.clone());
+        if !tcp && query.name().to_ascii().starts_with("big.") {
+            r.set_truncated(true);
+            continue;
+        }
         if query.query_type() == RecordType::A {
             r.add_answer(Record::from_rdata(
                 query.name().clone(),
@@ -41,7 +46,7 @@ fn start_upstream() -> SocketAddr {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, peer)) = udp.recv_from(&mut buf) {
-            if let Some(r) = answer(&buf[..n]) {
+            if let Some(r) = answer(&buf[..n], false) {
                 let _ = udp.send_to(&r, peer);
             }
         }
@@ -55,7 +60,7 @@ fn start_upstream() -> SocketAddr {
             }
             let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
             if s.read_exact(&mut q).is_ok() {
-                if let Some(r) = answer(&q) {
+                if let Some(r) = answer(&q, true) {
                     let _ = s.write_all(&(r.len() as u16).to_be_bytes());
                     let _ = s.write_all(&r);
                 }
@@ -83,46 +88,72 @@ struct Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
+            eprintln!("--- stderr de dblockd ---\n{log}");
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
+/// Starts `dblockd --dev`; retries with a new port if another process grabbed
+/// the one we picked (free_port is inherently racy).
 fn spawn_daemon(tag: &str, settings: &Settings) -> Daemon {
     let dir = std::env::temp_dir().join(format!("dblock-e2e-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("settings.json"),
-        serde_json::to_vec(settings).unwrap(),
-    )
-    .unwrap();
     let socket = dir.join("d.sock");
-    let dns: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let upstream = start_upstream();
-    let child = Command::new(env!("CARGO_BIN_EXE_dblockd"))
-        .args(["--dev", "--minute-secs", "1"])
-        .arg("--dns")
-        .arg(dns.to_string())
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--state-dir")
-        .arg(&dir)
-        .arg("--upstream")
-        .arg(upstream.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn dblockd");
-    let d = Daemon {
-        child,
-        dir,
-        socket,
-        dns,
-    };
-    wait_for(Duration::from_secs(10), || {
-        request(&d.socket, &Request::GetStatus).is_ok()
-    });
-    d
+    for _ in 0..5 {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec(settings).unwrap(),
+        )
+        .unwrap();
+        let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+        let dns: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_dblockd"))
+            .args(["--dev", "--minute-secs", "1"])
+            .arg("--dns")
+            .arg(dns.to_string())
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(&dir)
+            .arg("--upstream")
+            .arg(upstream.to_string())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("spawn dblockd");
+        let mut d = Daemon {
+            child,
+            dir: dir.clone(),
+            socket: socket.clone(),
+            dns,
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if request(&d.socket, &Request::GetStatus).is_ok() {
+                let bound = !std::fs::read_to_string(d.dir.join("daemon.log"))
+                    .unwrap_or_default()
+                    .contains("no se pudo abrir");
+                if bound {
+                    return d;
+                }
+                break;
+            }
+            if d.child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = d.child.kill();
+        let _ = d.child.wait();
+        std::mem::forget(d); // keep the dir for the next attempt
+    }
+    panic!("dblockd no arrancó");
 }
 
 fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) {
@@ -142,7 +173,11 @@ fn query_msg(name: &str, t: RecordType) -> Vec<u8> {
 }
 
 fn rand_id() -> u16 {
-    (Instant::now().elapsed().subsec_nanos() ^ std::process::id()) as u16
+    let mut b = [0u8; 2];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("urandom");
+    u16::from_ne_bytes(b)
 }
 
 fn dns_udp(addr: SocketAddr, name: &str, t: RecordType) -> Message {
@@ -177,9 +212,9 @@ fn a_records(m: &Message) -> Vec<(Ipv4Addr, u32)> {
         .collect()
 }
 
-fn status(sock: &Path) -> Status {
+fn status(sock: &Path) -> EngineView {
     match request(sock, &Request::GetStatus).unwrap() {
-        Response::Status(s) => *s,
+        Response::Status(s) => s.view,
         other => panic!("respuesta inesperada {other:?}"),
     }
 }
@@ -202,6 +237,18 @@ fn full_flow_over_real_dns_and_ipc() {
     settings.networks.get_mut("reddit").unwrap().daily_limit_min = 2;
     let d = spawn_daemon("flow", &settings);
 
+    // Truncated upstream answers are retried over TCP for TCP clients; UDP
+    // clients get the truncated answer.
+    assert_eq!(
+        a_records(&dns_tcp(d.dns, "big.example.com.", RecordType::A)),
+        vec![(UPSTREAM_IP, 300)]
+    );
+    assert!(dns_udp(d.dns, "big.example.com.", RecordType::A).truncated());
+    match request(&d.socket, &Request::GetStatus).unwrap() {
+        Response::Status(st) => assert!(st.problems.is_empty(), "{:?}", st.problems),
+        other => panic!("{other:?}"),
+    }
+
     // Fresh install: protection off → nothing blocked, usage still tracked.
     assert!(!status(&d.socket).protection.on);
     assert_eq!(
@@ -213,6 +260,13 @@ fn full_flow_over_real_dns_and_ipc() {
         request(&d.socket, &on(Mode::Total)).unwrap(),
         Response::Status(_)
     ));
+    // Enforcement ran: in dev mode the dry run logs each application.
+    wait_for(Duration::from_secs(5), || {
+        std::fs::read_to_string(d.dir.join("daemon.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("bloqueo aplicado:") && !l.contains("aplicado: 0 "))
+    });
 
     // Non-social traffic is forwarded unchanged (UDP and TCP).
     assert_eq!(
@@ -339,14 +393,15 @@ fn full_flow_over_real_dns_and_ipc() {
         panic!("esperaba estado");
     };
     let at = st
+        .view
         .protection
         .deactivation_at
         .expect("desactivación pendiente");
-    assert!((at - st.now - 24 * 3600).abs() <= 1);
+    assert!((at - st.view.now - 24 * 3600).abs() <= 1);
     let Response::Status(st) = request(&d.socket, &Request::CancelDeactivation).unwrap() else {
         panic!("esperaba estado");
     };
-    assert!(st.protection.on && st.protection.deactivation_at.is_none());
+    assert!(st.view.protection.on && st.view.protection.deactivation_at.is_none());
 
     // History reflects today's usage.
     let Response::History(h) = request(&d.socket, &Request::GetHistory { days: 7 }).unwrap() else {

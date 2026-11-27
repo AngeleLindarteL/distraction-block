@@ -1,19 +1,21 @@
 /* Distraction Block — visual layer ("Glass"). Renders daemon state; all
    formatting and state→view decisions come from logic.mjs. */
 import {
-  fmtMin, fmtHM, fmtClock, fmtLong, plural, progress, tileColor, inkColor, activeNetworks,
-  cardView, sideStatus, protectionView, settingsLock, problemNotices, todayTotals,
-  ladderChips, historyRows, chartLabel, stepLimit, parseRoute, ladderAvailable,
+  fmtMin, fmtHM, fmtClock, fmtLong, plural, progress, activeNetworks, cardView, sideStatus,
+  protectionView, notices, todayTotals, ladderChips, historyRows, chartLabel, stepLimit,
+  limitLabel, splitQuiet, parseRoute,
 } from "./logic.mjs";
 
 const TAURI = window.__TAURI__;
+/** Client error meaning no daemon socket exists (ipc::NOT_INSTALLED). */
+const NOT_INSTALLED = "servicio-no-instalado";
 const invoke = (cmd, args) =>
   TAURI && TAURI.core ? TAURI.core.invoke(cmd, args) : Promise.reject("Sin conexión con la app");
 
 const app = {
   status: null,
   connected: null, // null = not known yet
-  failures: 0,
+  down: false, // installed but not answering
   offset: 0,
   route: parseRoute(location.hash),
   sig: "",
@@ -24,7 +26,6 @@ const app = {
   installing: false,
   installError: "",
   busy: false,
-  mode: null, // mode picked in Ajustes while protection is off
 };
 
 /* ---------- helpers ---------- */
@@ -34,8 +35,8 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const nowSec = () => Date.now() / 1000 + app.offset;
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const ic = (name, cls = "") => `<svg class="i ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
-const br = (id, cls = "") => id === "custom" ? ic("globe", cls) : `<svg class="i b ${cls}" aria-hidden="true"><use href="#b-${esc(id)}"/></svg>`;
-const appIcon = (n) => `<span class="app" style="--c:${esc(tileColor(n))}">${br(n.id)}</span>`;
+const br = (id, cls = "") => `<svg class="i b ${cls}" aria-hidden="true"><use href="#b-${esc(id)}"/></svg>`;
+const appIcon = (n) => `<span class="app" style="--c:${esc(n.tile_color)}">${br(n.id)}</span>`;
 const netById = (id) => app.status.networks.find((n) => n.id === id);
 const errMsg = (e) => (typeof e === "string" ? e : (e && e.message) || "Error inesperado");
 
@@ -63,7 +64,6 @@ function accept(r) {
   if (r && r.type === "Status") {
     app.status = r.data;
     app.offset = r.data.now - Date.now() / 1000;
-    if (app.mode === null || r.data.protection.on) app.mode = r.data.protection.mode;
   }
 }
 
@@ -72,9 +72,10 @@ async function poll() {
     accept(await invoke("get_status"));
     app.connected = true;
     app.failures = 0;
-  } catch (_) {
-    app.failures += 1;
-    if (app.failures >= 2 || app.connected === null) app.connected = false;
+    app.down = false;
+  } catch (e) {
+    if (errMsg(e) === NOT_INSTALLED) app.connected = false;
+    else { app.down = true; if (app.connected === null) app.connected = true; }
   }
   render();
 }
@@ -132,7 +133,7 @@ function shell(page) {
       const inner = st.until ? `<span data-until="${st.until}"></span>` : esc(st.text);
       side = `<span class="st ${st.tone}">${st.icon ? ic(st.icon, "sm") : ""}${inner}</span>`;
     }
-    return `<a class="nav ${r === "red" && app.route.param === n.id ? "cur" : ""}" href="#/red/${encodeURIComponent(n.id)}"><span class="bi" style="--c:${esc(tileColor(n))}">${br(n.id)}</span>${esc(n.name)}${side}</a>`;
+    return `<a class="nav ${r === "red" && app.route.param === n.id ? "cur" : ""}" href="#/red/${encodeURIComponent(n.id)}"><span class="bi" style="--c:${esc(n.tile_color)}">${br(n.id)}</span>${esc(n.name)}${side}</a>`;
   }).join("");
   const p = s.protection;
   const foot = `<div class="side-foot"><span class="dot ${p.on ? "on" : ""}"></span><div>${p.on ? "Protegido" : "Sin protección"}<small>${p.deactivation_at ? "Se desactiva pronto" : "Modo " + (p.mode === "total" ? "Total" : "Suave")}</small></div></div>`;
@@ -142,8 +143,9 @@ function shell(page) {
     <div class="scroll">${page}</div></main>`;
 }
 
-function notices() {
-  return problemNotices(app.status).map((t) => `<div class="notice">${ic("shield-off")}<span>${esc(t)}</span></div>`).join("");
+function noticesHtml() {
+  const list = app.down ? ["El servicio no responde. Reintentando…"] : notices(app.status);
+  return list.map((t) => `<div class="notice">${ic("shield-off")}<span>${esc(t)}</span></div>`).join("");
 }
 
 /* ---------- Hoy ---------- */
@@ -160,7 +162,7 @@ function hero() {
   const title = v.kind === "pending"
     ? `${esc(v.title)} <span data-until="${v.until}" data-fmt="long">${fmtLong(v.until - nowSec())}</span>`
     : esc(v.title);
-  const mode = v.kind === "off" ? (app.mode === "total" ? "Total" : "Suave") : v.mode;
+  const mode = v.mode;
   return `<section class="hero glass" style="--hc:${v.color}"><div class="orb">${ic(v.icon)}</div>
     <div style="z-index:1"><span class="modepill">${ic(mode === "Total" ? "shield" : "feather", "sm")} Modo ${mode}</span><h2>${title}</h2><p>${esc(v.text)}</p><div class="acts">${action}</div></div>
     <div class="total"><b>${hm.h ? `${hm.h}<small> h </small>` : ""}${hm.m}<small> min</small></b><span>en redes hoy · ${plural(t.attempts, "intento bloqueado", "intentos bloqueados")}</span></div></section>`;
@@ -178,13 +180,13 @@ function card(n) {
     body = `<div class="blk"><span>${ic("shield-off", "sm")} Sin bloqueo</span></div>`;
   } else if (v.kind === "blocked") {
     const att = n.blocked_attempts_today ? `${ic("hand", "sm")} ${plural(n.blocked_attempts_today, "intento", "intentos")} hoy` : "";
-    const btn = ladderAvailable(app.status)
+    const btn = app.status.ladder_available
       ? `<button class="pill small" data-act="unlock-ask" data-id="${esc(n.id)}" ${v.unlockable ? "" : "disabled title=\"Hay otra espera en curso\""}>${ic("lock-open", "sm")} Desbloquear</button>`
       : "";
     body = `<div class="blk"><span>${att}</span>${btn}</div>`;
   } else if (v.kind === "free") {
     const p = n.limit_min ? n.usage_today_min / n.limit_min : 0;
-    body = `<div style="margin-top:auto"><div class="free-n">${v.free} <small>min libres</small></div><div class="lin" style="--p:${p};--c:${esc(inkColor(n))};margin-top:10px"><i></i></div></div>`;
+    body = `<div style="margin-top:auto"><div class="free-n">${v.free} <small>min libres</small></div><div class="lin" style="--p:${p};--c:${esc(n.ink_color)};margin-top:10px"><i></i></div></div>`;
   } else if (v.kind === "waiting") {
     body = `<div class="cb">${ring(v, "var(--orange)", "hourglass")}<div><div class="cd" data-until="${v.until}"></div><small>para desbloquear</small></div><button class="pill small" style="margin-left:auto" data-act="unlock-cancel">Cancelar</button></div>`;
   } else {
@@ -194,10 +196,14 @@ function card(n) {
 }
 
 function viewHoy() {
-  const nets = activeNetworks(app.status);
-  return `<section class="page">${notices()}${hero()}${nets.length
-    ? `<div class="cards">${nets.map(card).join("")}</div>`
-    : `<div class="glass empty">No hay redes controladas. Actívalas en <a href="#/ajustes">Ajustes</a>.</div>`}</section>`;
+  const { cards, quiet } = splitQuiet(app.status);
+  const quietRow = quiet.length
+    ? `<div class="glass quiet">${ic("lock", "sm")}<span>Siempre bloqueadas</span><span class="quiet-icons">${quiet.map((n) => `<a href="#/red/${encodeURIComponent(n.id)}" title="${esc(n.name)}">${appIcon(n)}</a>`).join("")}</span></div>`
+    : "";
+  const body = cards.length || quiet.length
+    ? `${cards.length ? `<div class="cards">${cards.map(card).join("")}</div>` : ""}${quietRow}`
+    : `<div class="glass empty">No hay redes controladas. Actívalas en <a href="#/ajustes">Ajustes</a>.</div>`;
+  return `<section class="page">${noticesHtml()}${hero()}${body}</section>`;
 }
 
 /* ---------- chart ---------- */
@@ -239,8 +245,8 @@ function viewHistorial() {
     <div class="stat glass" style="--sc:var(--blue)"><span class="si">${ic("clock")}</span><div><b>${fmtMin(sum)}</b><span>Tiempo total</span></div></div>
     <div class="stat glass" style="--sc:#af52de"><span class="si">${ic("activity")}</span><div><b>${fmtMin(sum / days.length)}</b><span>Media diaria</span></div></div>
     <div class="stat glass" style="--sc:var(--orange)"><span class="si">${ic("hand")}</span><div><b>${att}</b><span>Intentos bloqueados</span></div></div></div>
-    <div class="chartcard glass">${chart(days, rows.map((r) => r.n), { w: 760, h: 190, gap: app.range === 7 ? 30 : 7, r: 3, seam: 2, color: inkColor })}</div>
-    <div class="glass list">${rows.map((r) => `<div class="row">${appIcon(r.n)}<a class="nm" href="#/red/${encodeURIComponent(r.n.id)}">${esc(r.n.name)}</a><div class="lin" style="--p:${r.minutes / top};--c:${esc(inkColor(r.n))}"><i></i></div><span class="v">${fmtMin(r.minutes)}</span><span class="sub">${plural(r.attempts, "intento", "intentos")}</span></div>`).join("")}</div></section>`;
+    <div class="chartcard glass">${chart(days, rows.map((r) => r.n), { w: 760, h: 190, gap: app.range === 7 ? 30 : 7, r: 3, seam: 2, color: (n) => n.ink_color })}</div>
+    <div class="glass list">${rows.map((r) => `<div class="row">${appIcon(r.n)}<a class="nm" href="#/red/${encodeURIComponent(r.n.id)}">${esc(r.n.name)}</a><div class="lin" style="--p:${r.minutes / top};--c:${esc(r.n.ink_color)}"><i></i></div><span class="v">${fmtMin(r.minutes)}</span><span class="sub">${plural(r.attempts, "intento", "intentos")}</span></div>`).join("")}</div></section>`;
 }
 
 /* ---------- Red (detail) ---------- */
@@ -250,7 +256,7 @@ function viewRed(id) {
   if (!n) return `<div class="glass empty">Esta red no existe.</div>`;
   const s = app.status;
   const v = cardView(n, s);
-  const lk = settingsLock(s);
+  const lk = s.locked_reason;
   const stTxt = {
     off: ["shield-off", "Sin protección"],
     blocked: ["lock", v.sub],
@@ -259,22 +265,22 @@ function viewRed(id) {
     unlocked: ["lock-open", "Desbloqueada temporalmente"],
   }[v.kind];
   let acts = "";
-  if (v.kind === "blocked" && ladderAvailable(s)) acts = `<button class="pill blue" data-act="unlock-ask" data-id="${esc(n.id)}" ${v.unlockable ? "" : "disabled"}>${ic("lock-open")} Desbloquear</button>`;
+  if (v.kind === "blocked" && s.ladder_available) acts = `<button class="pill blue" data-act="unlock-ask" data-id="${esc(n.id)}" ${v.unlockable ? "" : "disabled"}>${ic("lock-open")} Desbloquear</button>`;
   if (v.kind === "waiting") acts = `${ring(v, "var(--orange)", "hourglass")}<div><div class="cd" data-until="${v.until}"></div><small style="color:var(--text-2);font-size:12px">luego ${v.grant} min</small></div><button class="pill" data-act="unlock-cancel">Cancelar</button>`;
   if (v.kind === "unlocked") acts = `<div><div class="cd" data-until="${v.until}"></div><small style="color:var(--text-2);font-size:12px">restantes</small></div>`;
   const days = app.history[30];
   loadHistory(30);
   const last7 = days ? days.slice(-7).reduce((a, d) => a + ((d.networks[n.id] || {}).minutes || 0), 0) : 0;
-  const custom = n.id === "custom";
+  const custom = n.editable_domains;
   const doms = n.domains.map((d) => `<div class="dom">${ic("ban", "sm")} ${esc(d.domain)}${custom && !lk ? `<button data-act="dom-del" data-v="${esc(d.domain)}" aria-label="Quitar">${ic("x", "sm")}</button>` : ""}</div>`).join("");
   const add = custom && !lk ? `<div class="addrow"><input id="dom-in" data-enter="1" placeholder="Añadir dominio" spellcheck="false"><button class="pill small blue" data-act="dom-add" aria-label="Añadir">${ic("plus", "sm")}</button></div>` : "";
   return `<section class="page"><div class="dhead glass">${appIcon(n)}<div><h2>${esc(n.name)}</h2><p>${ic(stTxt[0], "sm")} ${esc(stTxt[1])}</p></div><div class="acts">${acts}</div></div>
     <div class="stats"><div class="stat glass" style="--sc:var(--blue)"><span class="si">${ic("clock")}</span><div><b>${fmtMin(n.usage_today_min)}</b><span>Hoy</span></div></div>
     <div class="stat glass" style="--sc:#af52de"><span class="si">${ic("calendar")}</span><div><b>${days ? fmtMin(last7) : "—"}</b><span>Últimos 7 días</span></div></div>
     <div class="stat glass" style="--sc:var(--orange)"><span class="si">${ic("hand")}</span><div><b>${n.blocked_attempts_today}</b><span>Intentos hoy</span></div></div></div>
-    <div class="chartcard glass">${days ? chart(days.slice(-14), [n], { w: 760, h: 140, gap: 12, r: 6, seam: 1.5, color: () => (tileColor(n) === n.color ? n.color : "var(--blue)") }) : ""}</div>
+    <div class="chartcard glass">${days ? chart(days.slice(-14), [n], { w: 760, h: 140, gap: 12, r: 6, seam: 1.5, color: () => n.ink_color }) : ""}</div>
     <div class="two"><div><div class="gh">${ic("globe", "sm")} Dominios</div><div class="glass" style="border-radius:16px">${doms || `<div class="dom">${ic("globe", "sm")} Sin dominios todavía</div>`}${add}</div></div>
-    <div><div class="gh">${ic("timer", "sm")} Límite diario</div><div class="glass" style="border-radius:16px;padding:16px"><div class="stepper"><button ${lk ? "disabled" : ""} data-act="limit" data-id="${esc(n.id)}" data-v="-5" aria-label="Menos">${ic("minus", "sm")}</button><span>${n.limit_min ? n.limit_min + " min / día" : "Siempre"}</span><button ${lk ? "disabled" : ""} data-act="limit" data-id="${esc(n.id)}" data-v="5" aria-label="Más">${ic("plus", "sm")}</button></div>
+    <div><div class="gh">${ic("timer", "sm")} Límite diario</div><div class="glass" style="border-radius:16px;padding:16px"><div class="stepper"><button ${lk ? "disabled" : ""} data-act="limit" data-id="${esc(n.id)}" data-v="-1" aria-label="Menos">${ic("minus", "sm")}</button><span>${limitLabel(n.limit_min)}</span><button ${lk ? "disabled" : ""} data-act="limit" data-id="${esc(n.id)}" data-v="1" aria-label="Más">${ic("plus", "sm")}</button></div>
     <p class="hint">Minutos libres al día antes de bloquear. Con 0 queda siempre bloqueada.</p>${lk ? `<p class="lockhint">${ic("lock", "sm")} ${esc(lk)}</p>` : ""}</div></div></div></section>`;
 }
 
@@ -291,21 +297,22 @@ function lockBan(lk) {
 function viewAjustes() {
   const s = app.status;
   const cfg = s.settings;
-  const lk = settingsLock(s);
-  const mode = app.mode;
+  const lk = s.locked_reason;
+  const mode = s.protection.mode;
   const theme = getTheme();
   const rows = s.networks.map((n) => {
     const ns = cfg.networks[n.id] || { managed: true, daily_limit_min: 0 };
-    const lim = ns.daily_limit_min ? ns.daily_limit_min + " min" : "Siempre";
+    const lim = limitLabel(ns.daily_limit_min);
     const ctl = lk
       ? `<span class="lim">${ns.managed ? lim : ""}</span>`
-      : `<div class="stepper"><button data-act="limit" data-id="${esc(n.id)}" data-v="-5" aria-label="Menos">${ic("minus", "sm")}</button><span>${lim}</span><button data-act="limit" data-id="${esc(n.id)}" data-v="5" aria-label="Más">${ic("plus", "sm")}</button></div>`;
+      : `<div class="stepper"><button data-act="limit" data-id="${esc(n.id)}" data-v="-1" aria-label="Menos">${ic("minus", "sm")}</button><span>${lim}</span><button data-act="limit" data-id="${esc(n.id)}" data-v="1" aria-label="Más">${ic("plus", "sm")}</button></div>`;
     return `<div class="srow ${ns.managed ? "" : "off"}"><button class="sw ${ns.managed ? "on" : ""}" data-act="net-toggle" data-id="${esc(n.id)}" aria-label="${esc(n.name)}" aria-pressed="${ns.managed}" ${lk ? "disabled" : ""}></button>${appIcon(n)}<span class="lbl">${esc(n.name)}</span>${ctl}</div>`;
   }).join("");
   const chips = ladderChips(s, false).map((c) => `<li><span class="lw">${fmtMin(c.min)}</span><span class="la">${ic("arrow-right")}</span><span class="lg">${fmtMin(c.min)}</span></li>`).join("");
   const doms = cfg.custom_domains.map((d) => `<span class="chip">${ic("globe")} ${esc(d)}${lk ? "" : `<button data-act="dom-del" data-v="${esc(d)}" aria-label="Quitar">${ic("x")}</button>`}</span>`).join("");
   const domAdd = lk ? "" : `<div class="addrow"><input id="dom-in" data-enter="1" placeholder="ejemplo.com" spellcheck="false"><button class="pill small blue" data-act="dom-add" aria-label="Añadir">${ic("plus", "sm")}</button></div>`;
   const svc = s.mode === "dev" ? ["Servicio en modo de prueba", "No aplica el bloqueo al sistema"] : ["Servicio instalado", "En ejecución desde el arranque"];
+  const uninstall = `<button class="pill small" data-act="uninstall" ${s.protection.on ? "disabled title=\"Desactiva la protección para desinstalar\"" : ""}>Desinstalar</button>`;
   return `<section class="page ${lk ? "ro" : ""}">${lk ? lockBan(lk) : ""}
     <div class="group"><div class="gt">Modo <small>Se elige con la protección desactivada</small></div><div class="glass" style="border-radius:18px"><div class="modes">
     <button class="mode ${mode === "total" ? "sel" : ""}" data-act="set-mode" data-id="total" ${lk ? "disabled" : ""}><span class="mi">${ic("shield")}</span><div><b>Total</b><span>Desactivar exige 24 h. Desbloqueos por red con espera creciente.</span></div></button>
@@ -314,7 +321,7 @@ function viewAjustes() {
     <div class="two"><div class="group"><div class="gt">Escalera de desbloqueo <small>Modo Total · se reinicia a diario</small></div><div class="glass" style="border-radius:18px"><ol class="ladder">${chips}</ol><p class="hint" style="padding:0 16px 14px;margin:0">Esperas X minutos y obtienes X minutos de uso.</p></div></div>
     <div class="group"><div class="gt">Dominios personalizados</div><div class="glass" style="border-radius:18px"><div class="chips">${doms || `<span class="hint" style="margin:0">Se bloquean junto con sus subdominios.</span>`}</div>${domAdd}</div></div></div>
     <div class="two"><div class="group"><div class="gt">Apariencia</div><div class="glass themes" style="border-radius:18px">${[["system", "t-sys", "Sistema"], ["light", "t-l", "Claro"], ["dark", "t-d", "Oscuro"]].map(([k, c, l]) => `<button class="th ${theme === k ? "sel" : ""}" data-act="set-theme" data-id="${k}"><i class="${c}"></i>${l}</button>`).join("")}</div></div>
-    <div class="group"><div class="gt">Servicio</div><div class="glass" style="border-radius:18px"><div class="srow"><span class="ok">${ic("circle-check")}</span><span class="lbl">${svc[0]}<small>${svc[1]}</small></span></div></div></div></div></section>`;
+    <div class="group"><div class="gt">Servicio</div><div class="glass" style="border-radius:18px"><div class="srow"><span class="ok">${ic("circle-check")}</span><span class="lbl">${svc[0]}<small>${svc[1]}</small></span>${uninstall}</div></div></div></div></section>`;
 }
 
 /* ---------- Onboarding ---------- */
@@ -359,7 +366,7 @@ function modalUnlock(n) {
   const s = app.status;
   const w = s.next_ladder_step_min;
   const chips = ladderChips(s).map((c) => `<li class="${c.cls}"><span class="lw">${fmtMin(c.min)}</span><span class="la">${ic("arrow-right")}</span><span class="lg">${fmtMin(c.min)}</span></li>`).join("");
-  return `<div class="m-head"><span class="m-icon" style="--c:${esc(tileColor(n))}">${br(n.id)}</span>${xBtn}</div>
+  return `<div class="m-head"><span class="m-icon" style="--c:${esc(n.tile_color)}">${br(n.id)}</span>${xBtn}</div>
     <h2 class="m-title">¿Desbloquear ${esc(n.name)}?</h2>
     <p class="m-cost">${ic("hourglass")}<span>Espera <b>${fmtMin(w)}</b> ${ic("arrow-right", "sm")} <b>${fmtMin(w)}</b> de uso</span></p>
     <p class="m-body">Cada desbloqueo de hoy pide más paciencia que el anterior. Si cambias de idea mientras esperas, puedes cancelarlo sin coste. El contador vuelve a empezar mañana.</p>
@@ -372,6 +379,17 @@ const modalOff = () => `<div class="m-head"><span class="m-icon">${ic("shield-of
   <p class="m-cost">${ic("clock")}<span>La protección se apagará dentro de <b>24 horas</b></span></p>
   <p class="m-body">El modo Total protege tus decisiones de los impulsos. Mientras esperas, todo sigue bloqueado y puedes cancelar la solicitud cuando quieras. Al terminar podrás editar redes, límites y modo.</p>
   <div class="m-actions"><button class="btn ghost" data-act="modal-close">Seguir protegido</button><button class="btn primary danger" data-act="off-confirm">${ic("power")} Solicitar</button></div>`;
+
+const modalTotalOn = () => `<div class="m-head"><span class="m-icon" style="--c:var(--blue)">${ic("shield")}</span>${xBtn}</div>
+  <h2 class="m-title">¿Activar el modo Total?</h2>
+  <p class="m-cost">${ic("clock")}<span>Para apagarlo tendrás que esperar <b>24 horas</b></span></p>
+  <p class="m-body">Mientras esté activo no podrás cambiar redes, límites ni modo. Podrás pedir desbloqueos por red con una espera que crece en cada uso.</p>
+  <div class="m-actions"><button class="btn ghost" data-act="modal-close">Todavía no</button><button class="btn primary" data-act="turn-on-confirm">${ic("shield-check")} Activar Total</button></div>`;
+
+const modalUninstall = () => `<div class="m-head"><span class="m-icon">${ic("power")}</span>${xBtn}</div>
+  <h2 class="m-title">¿Desinstalar el servicio?</h2>
+  <p class="m-body">Se detiene el bloqueo, se restaura la red y se borran ajustes e historial. Después puedes arrastrar la app a la papelera.</p>
+  <div class="m-actions"><button class="btn ghost" data-act="modal-close">Cancelar</button><button class="btn primary danger" data-act="uninstall-confirm">${ic("power")} Desinstalar</button></div>`;
 
 const modalSuaveOff = () => `<div class="m-head"><span class="m-icon">${ic("shield-off")}</span>${xBtn}</div>
   <h2 class="m-title">¿Desactivar el bloqueo?</h2>
@@ -398,13 +416,28 @@ const A = {
   "off-confirm": () => { closeModal(); act(() => invoke("request_deactivation"), "Se desactivará en 24 h"); },
   "suave-off": () => { closeModal(); act(() => invoke("set_protection", { on: false, mode: "suave" }), "Protección desactivada"); },
   "off-cancel": () => act(() => invoke("cancel_deactivation"), "Solicitud cancelada"),
-  "turn-on": () => act(() => invoke("set_protection", { on: true, mode: app.mode }), "Protección activada"),
-  "set-mode": (m) => { if (!settingsLock(app.status)) { app.mode = m; render(); } },
+  "turn-on": () => (app.status.protection.mode === "total" ? openModal(modalTotalOn()) : A["turn-on-confirm"]()),
+  "turn-on-confirm": () => {
+    closeModal();
+    act(() => invoke("set_protection", { on: true, mode: app.status.protection.mode }), "Protección activada");
+  },
+  "set-mode": (m) => act(() => invoke("set_protection", { on: false, mode: m })),
+  uninstall: () => openModal(modalUninstall()),
+  "uninstall-confirm": async () => {
+    closeModal();
+    try {
+      await invoke("uninstall_service");
+      toast("Servicio desinstalado");
+    } catch (e) {
+      toast(errMsg(e));
+    }
+    poll();
+  },
   "set-theme": (t) => { setTheme(t); render(); },
   range: (r) => { app.range = Number(r); render(); },
   limit: (id, d) => updateSettings((s) => {
     const ns = s.networks[id] || { managed: true, daily_limit_min: 0 };
-    s.networks[id] = { ...ns, daily_limit_min: stepLimit(ns.daily_limit_min, Number(d)) };
+    s.networks[id] = { ...ns, daily_limit_min: stepLimit(app.status, ns.daily_limit_min, Number(d)) };
   }),
   "net-toggle": (id) => updateSettings((s) => {
     const ns = s.networks[id] || { managed: true, daily_limit_min: 0 };
@@ -445,7 +478,7 @@ document.addEventListener("keydown", (e) => {
 
 function signature() {
   const s = app.status;
-  const base = [app.route, app.connected, app.installing, app.installError, app.range, app.mode, getTheme()];
+  const base = [app.route, app.connected, app.down, app.installing, app.installError, app.range, getTheme()];
   if (!s) return JSON.stringify(base);
   const nets = s.networks.map((n) => [n.id, n.managed, n.state, n.usage_today_min, n.limit_min, n.blocked_attempts_today, n.domains.length]);
   return JSON.stringify([base, nets, s.protection, s.settings, s.unlocks_today, s.next_ladder_step_min, s.mode, s.dns_layer_active, s.hosts_layer_active, Object.keys(app.history)]);
@@ -459,6 +492,7 @@ function render() {
     let html;
     if (app.connected === null) html = `<main class="main"><div class="loading">${ic("rotate-ccw", "spin")}</div></main>`;
     else if (app.connected === false) html = `<main class="main"><div class="scroll" style="padding:0">${viewOnboarding()}</div></main>`;
+    else if (!app.status) html = `<main class="main"><div class="scroll">${noticesHtml()}<div class="loading">${ic("rotate-ccw", "spin")}</div></div></main>`;
     else {
       const r = app.route.name;
       const page = r === "historial" ? viewHistorial() : r === "ajustes" ? viewAjustes() : r === "red" ? viewRed(app.route.param) : viewHoy();

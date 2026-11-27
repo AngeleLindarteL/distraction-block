@@ -62,29 +62,25 @@ fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-#[tauri::command]
-async fn install_service(app: tauri::AppHandle) -> Result<(), String> {
-    let resolve = |name: &str| {
-        app.path()
-            .resolve(name, BaseDirectory::Resource)
-            .map_err(|e| e.to_string())
-    };
-    let script = resolve("service.sh")?;
-    let bin = resolve("dblockd")?;
-    if !bin.exists() {
-        return Err(
-            "Esta compilación no incluye el servicio. Usa scripts/install.sh o el instalador .pkg."
-                .into(),
-        );
+/// Runs the bundled `service.sh <args>` as root via the macOS admin prompt.
+async fn run_service_script(
+    app: &tauri::AppHandle,
+    args: &[&str],
+    prompt: &str,
+) -> Result<(), String> {
+    let script = app
+        .path()
+        .resolve("service.sh", BaseDirectory::Resource)
+        .map_err(|e| e.to_string())?;
+    let mut cmd = format!("/bin/sh {}", sh_quote(&script.to_string_lossy()));
+    for a in args {
+        cmd.push(' ');
+        cmd.push_str(&sh_quote(a));
     }
-    let cmd = format!(
-        "/bin/sh {} install {}",
-        sh_quote(&script.to_string_lossy()),
-        sh_quote(&bin.to_string_lossy())
-    );
     let osa = format!(
-        "do shell script \"{}\" with administrator privileges with prompt \"Distraction Block necesita instalar su servicio del sistema.\"",
-        applescript_escape(&cmd)
+        "do shell script \"{}\" with administrator privileges with prompt \"{}\"",
+        applescript_escape(&cmd),
+        applescript_escape(prompt)
     );
     let out = tauri::async_runtime::spawn_blocking(move || {
         std::process::Command::new("/usr/bin/osascript")
@@ -96,15 +92,47 @@ async fn install_service(app: tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        if err.contains("-128") {
-            Err("Instalación cancelada".into())
-        } else {
-            Err(format!("No se pudo instalar: {}", err.trim()))
-        }
+        return Ok(());
     }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("-128") {
+        Err("Cancelado".into())
+    } else {
+        Err(format!("No se pudo completar: {}", err.trim()))
+    }
+}
+
+#[tauri::command]
+async fn install_service(app: tauri::AppHandle) -> Result<(), String> {
+    let bin = app
+        .path()
+        .resolve("dblockd", BaseDirectory::Resource)
+        .map_err(|e| e.to_string())?;
+    if !bin.exists() {
+        return Err(
+            "Esta compilación no incluye el servicio. Usa scripts/install.sh o el instalador .pkg."
+                .into(),
+        );
+    }
+    let bin = bin.to_string_lossy().into_owned();
+    run_service_script(
+        &app,
+        &["install", &bin],
+        "Distraction Block necesita instalar su servicio del sistema.",
+    )
+    .await
+}
+
+/// Uninstalls the service (the daemon refuses nothing here: the UI only
+/// offers it while protection is off).
+#[tauri::command]
+async fn uninstall_service(app: tauri::AppHandle) -> Result<(), String> {
+    run_service_script(
+        &app,
+        &["uninstall"],
+        "Distraction Block va a desinstalar su servicio del sistema.",
+    )
+    .await
 }
 
 fn main() {
@@ -118,7 +146,8 @@ fn main() {
             set_protection,
             request_deactivation,
             cancel_deactivation,
-            install_service
+            install_service,
+            uninstall_service
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Distraction Block");

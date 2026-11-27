@@ -13,10 +13,12 @@ macro_rules! log {
 }
 
 pub mod catalog;
+pub mod clock;
 pub mod daemon;
 pub mod dns;
 pub mod enforce;
 pub mod ipc;
+pub mod ips;
 pub mod rules;
 pub mod settings;
 pub mod storage;

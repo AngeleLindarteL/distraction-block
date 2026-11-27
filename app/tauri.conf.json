@@ -2,11 +2,13 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Distraction Block",
   "mainBinaryName": "distraction-block",
-  "version": "0.1.0",
-  "identifier": "com.distractionblock.app",
+  "identifier": "com.distractionblock.desktop",
   "build": {
     "frontendDist": "ui",
-    "beforeBuildCommand": "sh -c 'for d in . .. ../..; do if [ -f \"$d/scripts/bundle-daemon.sh\" ]; then exec sh \"$d/scripts/bundle-daemon.sh\"; fi; done; echo bundle-daemon.sh no encontrado >&2; exit 1'"
+    "beforeBuildCommand": {
+      "script": "sh scripts/bundle-daemon.sh",
+      "cwd": ".."
+    }
   },
   "app": {
     "withGlobalTauri": true,

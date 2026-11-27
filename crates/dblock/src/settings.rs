@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const DEFAULT_LADDER: [u32; 4] = [5, 15, 30, 60];
-pub const LIMIT_CHOICES: [u32; 9] = [0, 5, 10, 15, 30, 45, 60, 90, 120];
+/// Daily free allowance range: 0..=LIMIT_MAX_MIN in LIMIT_STEP_MIN steps.
+pub const LIMIT_MAX_MIN: u32 = 240;
+pub const LIMIT_STEP_MIN: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSettings {
@@ -58,7 +60,7 @@ impl Settings {
         self.networks
             .retain(|k, _| k == CUSTOM_NETWORK_ID || known.contains(k));
         for ns in self.networks.values_mut() {
-            ns.daily_limit_min = ns.daily_limit_min.min(24 * 60);
+            ns.daily_limit_min = ns.daily_limit_min.min(LIMIT_MAX_MIN);
         }
         let mut domains: Vec<String> = self
             .custom_domains
@@ -121,15 +123,15 @@ mod tests {
             custom_domains: vec!["B.com".into(), "b.com".into(), "bad".into()],
             ..Default::default()
         };
-        s.networks.get_mut("x").unwrap().daily_limit_min = 1000;
+        s.networks.get_mut("x").unwrap().daily_limit_min = 240;
         s.networks.get_mut("reddit").unwrap().daily_limit_min = 2000;
         s.networks
             .insert("unknown".into(), NetworkSettings::default());
         let n = s.normalized();
         assert_eq!(n.ladder, vec![5, 1000, 1440]);
         assert_eq!(n.custom_domains, vec!["b.com"]);
-        assert_eq!(n.network("x").daily_limit_min, 1000);
-        assert_eq!(n.network("reddit").daily_limit_min, 1440);
+        assert_eq!(n.network("x").daily_limit_min, 240);
+        assert_eq!(n.network("reddit").daily_limit_min, 240);
         assert!(!n.networks.contains_key("unknown"));
         assert_eq!(
             Settings {

@@ -6,6 +6,10 @@ use std::path::Path;
 
 pub const BEGIN: &str = "# >>> distraction-block >>>";
 pub const END: &str = "# <<< distraction-block <<<";
+/// Common host prefixes covered by the hosts layer (DNS covers every subdomain).
+pub const PREFIXES: [&str; 8] = [
+    "", "www.", "m.", "mobile.", "old.", "new.", "mbasic.", "music.",
+];
 
 /// Returns `current` with the managed section replaced (or removed when empty).
 pub fn render(current: &str, domains: &BTreeSet<String>) -> String {
@@ -28,8 +32,8 @@ pub fn render(current: &str, domains: &BTreeSet<String>) -> String {
     out.push_str(BEGIN);
     out.push('\n');
     for d in domains {
-        for host in [d.clone(), format!("www.{d}")] {
-            out.push_str(&format!("0.0.0.0 {host}\n:: {host}\n"));
+        for p in PREFIXES {
+            out.push_str(&format!("0.0.0.0 {p}{d}\n:: {p}{d}\n"));
         }
     }
     out.push_str(END);
@@ -39,7 +43,13 @@ pub fn render(current: &str, domains: &BTreeSet<String>) -> String {
 
 /// Rewrites the file only if the section changed.
 pub fn apply(sys: &dyn System, path: &Path, domains: &BTreeSet<String>) -> std::io::Result<()> {
-    let current = std::fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file counts as empty: any other read error must never
+    // lead to rewriting (and wiping) the user's hosts file.
+    let current = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let next = render(&current, domains);
     if next != current {
         sys.write_file(path, next.as_bytes())?;
@@ -58,6 +68,8 @@ mod tests {
         let d: BTreeSet<String> = ["instagram.com".to_string()].into();
         let with = render(base, &d);
         assert!(with.contains("0.0.0.0 www.instagram.com\n"));
+        assert!(with.contains("0.0.0.0 mbasic.instagram.com\n"));
+        assert!(with.contains(":: music.instagram.com\n"));
         assert!(with.contains(":: instagram.com\n"));
         assert_eq!(render(&with, &d), with);
         assert_eq!(render(&with, &BTreeSet::new()), base);
@@ -79,5 +91,13 @@ mod tests {
         apply(&f, &dir, &["x.com".to_string()].into()).unwrap();
         assert_eq!(f.files.lock().unwrap().len(), 1);
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn missing_hosts_file_counts_as_empty() {
+        let f = Fake::default();
+        let missing = std::env::temp_dir().join("dbh-does-not-exist");
+        apply(&f, &missing, &["x.com".to_string()].into()).unwrap();
+        assert_eq!(f.files.lock().unwrap().len(), 1);
     }
 }

@@ -1,30 +1,24 @@
-# cargo-mutants configuration.
-# Logic modules are mutated; the side-effecting runtime is covered by the e2e
-# test but not mutated (see justifications below).
-examine_globs = [
-  "crates/dblock/src/catalog.rs",
-  "crates/dblock/src/settings.rs",
-  "crates/dblock/src/rules.rs",
-  "crates/dblock/src/ipc.rs",
-  "crates/dblock/src/storage.rs",
-  "crates/dblock/src/dns.rs",
-  "crates/dblock/src/enforce/**/*.rs",
-]
-# Unit + regression tests only; the e2e test spawns a daemon and is slow.
-additional_cargo_test_args = ["--lib", "--test", "regression"]
+# cargo-mutants configuration: every logic and enforcement module is mutated
+# and the whole test suite (unit, regression and the end-to-end daemon test)
+# runs against each mutant.
+examine_globs = ["crates/dblock/src/**/*.rs"]
 exclude_re = [
   # Test-only recording fake: mutating the test double proves nothing.
-  "impl System for Fake",
-  # Real OS command execution / dev logging: only meaningful as root on macOS.
+  "impl System for (Fake|std::sync::Arc<Fake>)",
+  # Real OS command execution and dev-mode logging: only meaningful as root.
   "enforce/mod.rs:.*(replace|in) run\\b",
   "impl System for (MacSystem|DryRun)",
-  # Socket / network I/O: exercised end-to-end by tests/e2e.rs (real daemon,
-  # real UDP/TCP DNS and Unix socket), which is too slow to run per mutant.
-  "dns.rs:.*(replace|in) (bind|serve|serve_tcp|handle|process|forward|forward_udp|forward_tcp)\\b",
-  "ipc.rs:.*(replace|in) (request|request_any|client_sockets)\\b",
-  # Reads route/ipconfig output of the live machine; only a last-resort fallback.
-  "dnsconfig.rs:.*(replace|in) dhcp_dns\\b",
+  # Socket bind/accept loops and network-only helpers (exercised by e2e but
+  # their mutants just hang or fail to bind, i.e. time out).
+  "dns.rs:.*(replace|in) (bind|serve|serve_tcp)\\b",
+  "daemon.rs:.*(replace|in) bind_ipc\\b",
+  "clock.rs:.*(replace|in) sntp_now\\b",
+  # Cadence of the main loop's periodic housekeeping (usage flush every 60 s,
+  # re-assert every 30 s, SNTP every 4 h): running them more or less often is
+  # not observable in a test without waiting minutes. What they do is tested.
+  "daemon.rs:.*replace (>=|&&) with .* in run\\b",
+  # Thin CLI entry point.
+  "bin/dblockd.rs",
 ]
-# Note: the two `DomainIndex::lookup` mutants on `suffix[i + 1..]` turn the
-# suffix walk into an infinite loop; cargo-mutants reports them as TIMEOUT,
-# which means the mutant is detected (the tests never pass with it).
+# Note: `DomainIndex::lookup` mutants on `suffix[i + 1..]` loop forever and
+# are reported as TIMEOUT, i.e. detected.

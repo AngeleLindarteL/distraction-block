@@ -37,6 +37,10 @@ def main() -> None:
     for net, slug in BRANDS.items():
         body = inner((brands / f"{slug}.svg").read_text())
         out.append(f'<symbol id="b-{net}" viewBox="0 0 24 24" fill="currentColor">{body}</symbol>')
+    # The custom network uses the globe glyph as its "brand".
+    globe = inner((lucide / "globe.svg").read_text())
+    out.append(f'<symbol id="b-custom" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+               f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{globe}</symbol>')
     out.append("</svg>")
     Path(__file__).resolve().parent.parent.joinpath("app/ui/icons.svg").write_text("\n".join(out) + "\n")
 

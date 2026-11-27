@@ -15,7 +15,6 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 pub const BLOCK_TTL: u32 = 10;
 pub const SOCIAL_TTL_CAP: u32 = 30;
-const MAX_RECORDED_IPS: usize = 20_000;
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -211,7 +210,7 @@ async fn process(shared: &Shared, raw: &[u8], tcp: bool) -> Result<Option<Vec<u8
     match verdict {
         Verdict::Block => Ok(Some(sinkhole(&req)?)),
         Verdict::Forward => Ok(Some(forward(shared, raw, tcp).await?)),
-        Verdict::ForwardSocial { record_ips_for } => {
+        Verdict::ForwardSocial { domain, dedicated } => {
             let resp = forward(shared, raw, tcp).await?;
             let mut msg = match Message::from_vec(&resp) {
                 Ok(m) => m,
@@ -221,20 +220,26 @@ async fn process(shared: &Shared, raw: &[u8], tcp: bool) -> Result<Option<Vec<u8
                 return Ok(Some(resp));
             }
             let ips = cap_ttls(&mut msg, SOCIAL_TTL_CAP);
-            if let Some(domain) = record_ips_for {
-                let mut map = shared.ips.lock().unwrap_or_else(|p| p.into_inner());
-                for ip in ips {
-                    if ip.is_unspecified() || ip.is_loopback() {
-                        continue;
-                    }
-                    if map.len() < MAX_RECORDED_IPS || map.contains_key(&ip) {
-                        map.insert(ip, domain.clone());
-                    }
-                }
-            }
+            shared.record_ips(&domain, dedicated, &ips);
             Ok(Some(msg.to_vec().unwrap_or(resp)))
         }
     }
+}
+
+/// A truncated UDP answer is retried over TCP only for TCP clients (UDP
+/// clients get the truncated answer and retry over TCP themselves).
+pub fn needs_tcp_retry(resp: &[u8], client_tcp: bool) -> bool {
+    client_tcp && is_truncated(resp)
+}
+
+/// Whether `resp` answers `query` (same transaction id, full header).
+pub fn is_reply_to(resp: &[u8], query: &[u8]) -> bool {
+    resp.len() >= 12 && query.len() >= 2 && resp[0..2] == query[0..2]
+}
+
+/// TC (truncated) bit of a raw DNS response.
+pub fn is_truncated(resp: &[u8]) -> bool {
+    resp.len() > 2 && resp[2] & 0x02 != 0
 }
 
 /// Caps answer TTLs and returns the A/AAAA addresses found.
@@ -260,8 +265,7 @@ async fn forward(shared: &Shared, raw: &[u8], tcp: bool) -> Result<Vec<u8>, BoxE
     for up in upstreams {
         match forward_udp(up, raw).await {
             Ok(resp) => {
-                let truncated = resp.len() > 2 && resp[2] & 0x02 != 0;
-                if truncated && tcp {
+                if needs_tcp_retry(&resp, tcp) {
                     match forward_tcp(up, raw).await {
                         Ok(r) => return Ok(r),
                         Err(e) => last_err = e,
@@ -289,7 +293,7 @@ async fn forward_udp(up: SocketAddr, raw: &[u8]) -> Result<Vec<u8>, BoxErr> {
     let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
     loop {
         let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await??;
-        if n >= 12 && buf[0..2] == raw[0..2] {
+        if is_reply_to(&buf[..n], raw) {
             return Ok(buf[..n].to_vec());
         }
     }
@@ -363,6 +367,26 @@ mod tests {
         assert_eq!(servfail(&raw).unwrap()[2], 0x80 | 0x79);
         assert_eq!(servfail(&raw[..11]), None);
         assert_eq!(servfail(&[]), None);
+    }
+
+    #[test]
+    fn retry_and_reply_matching() {
+        assert!(needs_tcp_retry(&[0, 0, 0x02], true));
+        assert!(!needs_tcp_retry(&[0, 0, 0x02], false));
+        assert!(!needs_tcp_retry(&[0, 0, 0x00], true));
+        let q = [7u8, 9];
+        assert!(is_reply_to(&[7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &q));
+        assert!(!is_reply_to(&[7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &q));
+        assert!(!is_reply_to(&[7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0], &q));
+        assert!(!is_reply_to(&[7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[7]));
+    }
+
+    #[test]
+    fn truncation_bit() {
+        assert!(is_truncated(&[0, 0, 0x02]));
+        assert!(is_truncated(&[0, 0, 0x83]));
+        assert!(!is_truncated(&[0, 0, 0x81]));
+        assert!(!is_truncated(&[0, 0x02]));
     }
 
     #[test]

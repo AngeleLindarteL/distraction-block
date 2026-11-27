@@ -55,13 +55,15 @@ fn set_dns(sys: &dyn System, service: &str, servers: &[String]) -> bool {
 /// Points every enabled service at 127.0.0.1. Originals are recorded in
 /// `backup` and handed to `persist` BEFORE the system is changed. Existing
 /// originals are never overwritten (crash recovery). Safe to repeat.
+/// Returns false if setting any service failed.
 pub fn assert_override(
     sys: &dyn System,
     backup: &mut DnsBackup,
     mut persist: impl FnMut(&DnsBackup),
-) {
+) -> bool {
+    let mut ok = true;
     let Some(list) = sys.query("networksetup", &["-listallnetworkservices"]) else {
-        return;
+        return ok;
     };
     for svc in parse_services(&list.stdout) {
         let Some(out) = sys.query("networksetup", &["-getdnsservers", &svc]) else {
@@ -69,6 +71,10 @@ pub fn assert_override(
         };
         let current = parse_dns_servers(&out.stdout);
         let pointed_at_us = current == [LOOPBACK_DNS];
+        if pointed_at_us && !backup.originals.contains_key(&svc) {
+            // Not set by us (or state was lost): leave it alone.
+            continue;
+        }
         if !backup.originals.contains_key(&svc) {
             let orig = current
                 .iter()
@@ -82,10 +88,15 @@ pub fn assert_override(
         }
         backup.overridden = true;
         persist(backup);
-        if !pointed_at_us && set_dns(sys, &svc, &[LOOPBACK_DNS.to_string()]) {
-            crate::log!("DNS de «{svc}» → 127.0.0.1");
+        if !pointed_at_us {
+            if set_dns(sys, &svc, &[LOOPBACK_DNS.to_string()]) {
+                crate::log!("DNS de «{svc}» → 127.0.0.1");
+            } else {
+                ok = false;
+            }
         }
     }
+    ok
 }
 
 /// Restores the recorded originals and clears the backup.
@@ -96,24 +107,20 @@ pub fn restore(sys: &dyn System, backup: &mut DnsBackup) {
     *backup = DnsBackup::default();
 }
 
-/// Upstream servers: original manual servers, else resolv.conf, else the
-/// DHCP-provided server, plus fixed fallbacks. Never loopback.
-pub fn discover_upstreams(
-    sys: &dyn System,
-    backup: &DnsBackup,
-    resolv_conf: &str,
-) -> Vec<SocketAddr> {
-    let mut list: Vec<String> = backup.originals.values().flatten().cloned().collect();
-    if list.is_empty() {
-        list = resolv_conf
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("nameserver"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !is_loopback(s))
-            .collect();
-    }
-    if list.is_empty() {
-        list = dhcp_dns(sys);
+/// Upstream servers, captured from the primary network service: its original
+/// manual servers (saved before we overrode it), then the DHCP-provided
+/// servers of the primary interface, then fixed fallbacks. Never loopback.
+pub fn discover_upstreams(sys: &dyn System, backup: &DnsBackup) -> Vec<SocketAddr> {
+    let iface = primary_interface(sys);
+    let mut list: Vec<String> = iface
+        .as_deref()
+        .and_then(|i| service_for_interface(sys, i))
+        .and_then(|svc| backup.originals.get(&svc).cloned())
+        .unwrap_or_default();
+    if let Some(i) = &iface {
+        if let Some(o) = sys.query("ipconfig", &["getoption", i, "domain_name_server"]) {
+            list.extend(o.stdout.split_whitespace().map(String::from));
+        }
     }
     list.extend(FALLBACK_UPSTREAMS.iter().map(|s| s.to_string()));
     let mut seen = BTreeSet::new();
@@ -124,20 +131,37 @@ pub fn discover_upstreams(
         .collect()
 }
 
-fn dhcp_dns(sys: &dyn System) -> Vec<String> {
-    let Some(r) = sys.query("route", &["-n", "get", "default"]) else {
-        return vec![];
-    };
-    let Some(iface) = r.stdout.lines().find_map(|l| {
+fn primary_interface(sys: &dyn System) -> Option<String> {
+    let r = sys.query("route", &["-n", "get", "default"])?;
+    r.stdout.lines().find_map(|l| {
         l.trim()
             .strip_prefix("interface:")
             .map(|s| s.trim().to_string())
-    }) else {
-        return vec![];
-    };
-    sys.query("ipconfig", &["getoption", &iface, "domain_name_server"])
-        .map(|o| o.stdout.split_whitespace().map(String::from).collect())
-        .unwrap_or_default()
+    })
+}
+
+fn service_for_interface(sys: &dyn System, iface: &str) -> Option<String> {
+    let out = sys.query("networksetup", &["-listnetworkserviceorder"])?;
+    parse_service_order(&out.stdout, iface)
+}
+
+/// Finds the service name for `iface` in `networksetup -listnetworkserviceorder`.
+pub fn parse_service_order(out: &str, iface: &str) -> Option<String> {
+    let needle = format!("Device: {iface})");
+    let mut name = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('(').and_then(|l| l.split_once(") ")) {
+            if rest.0.chars().all(|c| c.is_ascii_digit() || c == '*') {
+                name = Some(rest.1.trim_start_matches('*').to_string());
+                continue;
+            }
+        }
+        if line.contains(&needle) {
+            return name;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -169,10 +193,10 @@ mod tests {
 
     #[test]
     fn override_saves_then_restores() {
-        let f = fake(&[("Wi-Fi", &[]), ("Ethernet", &["8.8.8.8"])]);
+        let f = fake(&[("Wi-Fi", &[]), ("Ethernet", &["8.8.8.8", "127.0.0.1"])]);
         let mut b = DnsBackup::default();
         let mut persisted = 0;
-        assert_override(&f, &mut b, |_| persisted += 1);
+        assert!(assert_override(&f, &mut b, |_| persisted += 1));
         assert!(persisted > 0);
         assert!(b.overridden);
         assert_eq!(f.dns.lock().unwrap()["Wi-Fi"], vec!["127.0.0.1"]);
@@ -201,27 +225,73 @@ mod tests {
         assert_eq!(b.originals["Wi-Fi"], vec!["1.1.1.1"]);
     }
 
+    const ORDER: &str = "An asterisk (*) denotes that a network service is disabled.\n\
+(1) Ethernet\n(Hardware Port: Ethernet, Device: en1)\n\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n";
+
     #[test]
-    fn upstreams_prefer_originals_and_skip_loopback() {
-        let f = Fake::default();
+    fn service_order_parsing() {
+        assert_eq!(parse_service_order(ORDER, "en0").as_deref(), Some("Wi-Fi"));
+        assert_eq!(
+            parse_service_order(ORDER, "en1").as_deref(),
+            Some("Ethernet")
+        );
+        assert_eq!(parse_service_order(ORDER, "en9"), None);
+        let disabled = "(*) Thunderbolt\n(Hardware Port: TB, Device: bridge0)\n";
+        assert_eq!(
+            parse_service_order(disabled, "bridge0").as_deref(),
+            Some("Thunderbolt")
+        );
+        assert_eq!(
+            parse_service_order("(1) X\n(Hardware Port: X, Device: en10)\n", "en1"),
+            None
+        );
+    }
+
+    #[test]
+    fn upstreams_from_primary_service_then_dhcp_then_fallbacks() {
+        let mut f = Fake::default();
+        f.canned
+            .insert("route -n get default".into(), "  interface: en0\n".into());
+        f.canned
+            .insert("networksetup -listnetworkserviceorder".into(), ORDER.into());
+        f.canned.insert(
+            "ipconfig getoption en0 domain_name_server".into(),
+            "192.168.1.1\n".into(),
+        );
         let mut b = DnsBackup::default();
-        b.originals.insert(
-            "Wi-Fi".into(),
-            vec!["192.168.1.1".into(), "127.0.0.1".into()],
-        );
-        b.originals.insert(
-            "Ethernet".into(),
-            vec!["192.168.1.1".into(), "1.1.1.1".into()],
-        );
-        let u = discover_upstreams(&f, &b, "nameserver 127.0.0.1\n");
-        let ips: Vec<String> = u.iter().map(|a| a.ip().to_string()).collect();
+        b.originals
+            .insert("Wi-Fi".into(), vec!["10.0.0.53".into(), "127.0.0.1".into()]);
+        b.originals
+            .insert("Ethernet".into(), vec!["172.16.0.1".into()]);
+        let ips: Vec<String> = discover_upstreams(&f, &b)
+            .iter()
+            .map(|a| a.ip().to_string())
+            .collect();
+        assert_eq!(ips, vec!["10.0.0.53", "192.168.1.1", "1.1.1.1", "9.9.9.9"]);
+        // Duplicates collapse; nothing known → only fallbacks.
+        b.originals
+            .insert("Wi-Fi".into(), vec!["192.168.1.1".into(), "1.1.1.1".into()]);
+        let ips: Vec<String> = discover_upstreams(&f, &b)
+            .iter()
+            .map(|a| a.ip().to_string())
+            .collect();
         assert_eq!(ips, vec!["192.168.1.1", "1.1.1.1", "9.9.9.9"]);
-        let u = discover_upstreams(
-            &f,
-            &DnsBackup::default(),
-            "nameserver 127.0.0.1\nnameserver 10.0.0.1\n",
-        );
-        assert_eq!(u[0].ip().to_string(), "10.0.0.1");
-        assert_eq!(u.len(), 3);
+        assert_eq!(discover_upstreams(&Fake::default(), &b).len(), 2);
+    }
+
+    #[test]
+    fn failed_set_is_reported() {
+        let mut f = fake(&[("Wi-Fi", &["1.1.1.1"])]);
+        f.fail_cmds = vec!["networksetup".into()];
+        assert!(!assert_override(&f, &mut DnsBackup::default(), |_| {}));
+    }
+
+    #[test]
+    fn loopback_service_without_backup_is_left_alone() {
+        let f = fake(&[("Wi-Fi", &["127.0.0.1"])]);
+        let mut b = DnsBackup::default();
+        assert_override(&f, &mut b, |_| {});
+        assert!(b.originals.is_empty());
+        assert!(f.calls.lock().unwrap().is_empty());
     }
 }

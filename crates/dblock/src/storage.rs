@@ -14,6 +14,8 @@ pub struct DaemonState {
     pub dns: DnsBackup,
     /// pf enable reference token, released on shutdown.
     pub pf_token: Option<String>,
+    /// Last trusted time we knew (lower bound for the clock after a restart).
+    pub trusted_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

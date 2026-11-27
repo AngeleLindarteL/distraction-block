@@ -11,6 +11,10 @@ use std::time::Duration;
 
 pub const ROOT_SOCKET: &str = "/var/run/dblockd.sock";
 pub const DEV_SOCKET: &str = "/tmp/dblockd-dev.sock";
+/// Client error returned when no daemon socket exists (service not installed).
+pub const NOT_INSTALLED: &str = "servicio-no-instalado";
+/// Longest accepted request line (the socket is world-writable).
+pub const MAX_LINE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -26,7 +30,8 @@ pub enum Request {
     GetHistory {
         days: u32,
     },
-    /// Turn protection on (any mode) or off (Suave only).
+    /// Turn protection on in `mode`, turn it off (Suave only), or — while
+    /// off — just choose the mode.
     SetProtection {
         on: bool,
         mode: Mode,
@@ -69,7 +74,7 @@ pub enum NetState {
     Allowed { remaining_free_min: u32 },
     Blocked,
     Waiting { until: i64, grant_min: u32 },
-    Unlocked { until: i64 },
+    Unlocked { until: i64, grant_min: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +88,13 @@ pub struct NetworkStatus {
     pub limit_min: u32,
     pub blocked_attempts_today: u32,
     pub domains: Vec<DomainEntry>,
+    /// Display colours: app tile and chart ink (dark-glyph brands differ).
+    pub tile_color: String,
+    pub ink_color: String,
+    /// The user edits this network's domains (the custom network).
+    pub editable_domains: bool,
+    /// An unlock wait can be requested right now.
+    pub can_unlock: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,20 +104,31 @@ pub enum DaemonMode {
     Dev,
 }
 
+/// Everything the rule engine knows, independent of the daemon process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Status {
+pub struct EngineView {
     pub now: i64,
     pub networks: Vec<NetworkStatus>,
     pub next_ladder_step_min: u32,
     /// Wait for the first N unlocks of the day (index = unlocks granted).
     pub ladder_preview: Vec<u32>,
+    pub ladder_available: bool,
     pub unlocks_today: u32,
     pub protection: Protection,
     pub settings: Settings,
+    /// Why settings are read-only right now (None = editable).
+    pub locked_reason: Option<String>,
+    pub limit_max_min: u32,
+    pub limit_step_min: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    #[serde(flatten)]
+    pub view: EngineView,
     pub mode: DaemonMode,
-    pub dns_layer_active: bool,
-    pub pf_layer_active: bool,
-    pub hosts_layer_active: bool,
+    /// Enforcement problems worth telling the user about (Spanish).
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +184,10 @@ pub fn request(path: &Path, req: &Request) -> Result<Response, String> {
 
 /// Tries each socket in turn; daemon-side errors become `Err(message)`.
 pub fn request_any(paths: &[PathBuf], req: &Request) -> Result<Response, String> {
-    let mut last = String::from("El servicio no está disponible");
+    if !paths.iter().any(|p| p.exists()) {
+        return Err(NOT_INSTALLED.into());
+    }
+    let mut last = String::from("El servicio no responde");
     for p in paths {
         match request(p, req) {
             Ok(Response::Error { message }) => return Err(message),
@@ -175,6 +201,33 @@ pub fn request_any(paths: &[PathBuf], req: &Request) -> Result<Response, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_and_client_sockets() {
+        assert_eq!(MAX_LINE, 65_536);
+        std::env::remove_var("DBLOCK_DEV");
+        assert_eq!(client_sockets(), vec![PathBuf::from(ROOT_SOCKET)]);
+        std::env::set_var("DBLOCK_DEV", "1");
+        assert_eq!(
+            client_sockets(),
+            vec![PathBuf::from(ROOT_SOCKET), PathBuf::from(DEV_SOCKET)]
+        );
+        std::env::remove_var("DBLOCK_DEV");
+    }
+
+    #[test]
+    fn request_any_distinguishes_missing_from_unresponsive() {
+        let missing = PathBuf::from("/nonexistent/dblock.sock");
+        assert_eq!(
+            request_any(&[missing], &Request::GetStatus),
+            Err(NOT_INSTALLED.into())
+        );
+        let not_a_socket = std::env::temp_dir().join(format!("dbipc-{}", std::process::id()));
+        std::fs::write(&not_a_socket, b"").unwrap();
+        let r = request_any(std::slice::from_ref(&not_a_socket), &Request::GetStatus).unwrap_err();
+        assert!(r.starts_with("No se pudo conectar"), "{r}");
+        let _ = std::fs::remove_file(not_a_socket);
+    }
 
     #[test]
     fn request_roundtrip() {

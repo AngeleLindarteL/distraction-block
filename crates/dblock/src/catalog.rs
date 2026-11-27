@@ -178,6 +178,24 @@ pub fn builtin_networks() -> Vec<Network> {
     ]
 }
 
+/// Background of the app tile: brands with a black/white glyph get a dark tile.
+pub fn tile_color(n: &Network) -> String {
+    match n.id.as_str() {
+        "x" | "threads" | "tiktok" => "#2a2a2e".into(),
+        _ => n.color.clone(),
+    }
+}
+
+/// Colour for chart bars and progress lines (readable on light and dark).
+pub fn ink_color(n: &Network) -> String {
+    match n.id.as_str() {
+        "tiktok" => "#25c4d6".into(),
+        "x" => "#8e8e93".into(),
+        "threads" => "#636366".into(),
+        _ => n.color.clone(),
+    }
+}
+
 /// Builds the custom "Personalizado" network from user domains.
 pub fn custom_network(domains: &[String]) -> Network {
     Network {
@@ -368,6 +386,23 @@ mod tests {
         assert!(idx.lookup("googleapis.com").is_none());
         assert!(idx.lookup("example.com").is_none());
         assert!(!idx.lookup("www.youtube.com").unwrap().dedicated_ips);
+    }
+
+    #[test]
+    fn display_colours() {
+        let nets = builtin_networks();
+        let x = nets.iter().find(|n| n.id == "x").unwrap();
+        let ig = nets.iter().find(|n| n.id == "instagram").unwrap();
+        assert_eq!(tile_color(x), "#2a2a2e");
+        assert_eq!(ink_color(x), "#8e8e93");
+        assert_eq!(tile_color(ig), ig.color);
+        assert_eq!(ink_color(ig), ig.color);
+        let tt = nets.iter().find(|n| n.id == "tiktok").unwrap();
+        assert_eq!(ink_color(tt), "#25c4d6");
+        let th = nets.iter().find(|n| n.id == "threads").unwrap();
+        assert_eq!(ink_color(th), "#636366");
+        assert_eq!(tile_color(th), "#2a2a2e");
+        assert_eq!(tile_color(tt), "#2a2a2e");
     }
 
     #[test]

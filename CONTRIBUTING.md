@@ -14,7 +14,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace          # unitarios + tests/regression.rs + tests/e2e.rs
 node --test app/ui/logic.test.mjs             # lógica de la interfaz
-cargo mutants -j 4              # opcional; exclusiones justificadas en .cargo/mutants.toml
+cargo mutants -j 4              # opcional (~10 min); exclusiones justificadas en .cargo/mutants.toml
 ```
 
 ## Principios
@@ -22,6 +22,7 @@ cargo mutants -j 4              # opcional; exclusiones justificadas en .cargo/m
 - **Monolito modular sencillo**: una biblioteca (`crates/dblock`) con módulos bien delimitados y la app Tauri como capa fina. Nada de abstracciones especulativas ni código duplicado.
 - **Lógica pura sin E/S**: `catalog`, `settings`, `rules` reciben el tiempo inyectado (`Clock`). Los efectos en el sistema pasan por el trait `enforce::System`; el modo `--dev` es otra implementación (`DryRun`), no un `if dev` repartido.
 - **El DNS nunca debe caer**: cualquier error en una consulta responde SERVFAIL; nada de `unwrap` en esa ruta.
+- **Una sola fuente**: colores, rango de límites, motivo de bloqueo de ajustes y si se puede desbloquear los calcula el servicio y van en `Status`; la UI no los recalcula.
 - **Interfaz**: la lógica pura de la UI vive en `app/ui/logic.mjs` y se prueba con `node --test`; `app.js` solo pinta. Textos visibles en español.
 - **Instalación**: `app/resources/service.sh` es la única implementación de instalar/detener/desinstalar; la usan la app, el `.pkg` y los scripts.
 - Cada bug corregido añade un caso con nombre en `crates/dblock/tests/regression.rs`.

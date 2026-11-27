@@ -4,7 +4,6 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export COPYFILE_DISABLE=1
-export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 APP="$ROOT/target/release/bundle/macos/Distraction Block.app"
 WORK="$ROOT/target/pkg"

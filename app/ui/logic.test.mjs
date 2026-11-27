@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import * as L from "./logic.mjs";
 
 const net = (id, state, extra = {}) => ({
-  id, name: id, color: "#123456", managed: true, state,
+  id, name: id, color: "#123456", managed: true, state, can_unlock: state?.kind === "Blocked",
   usage_today_min: 0, limit_min: 0, blocked_attempts_today: 0, domains: [{ domain: id + ".com" }], ...extra,
 });
 const prot = (on, mode = "total", deactivation_at = null) => ({ on, mode, deactivation_at });
 const status = (networks, extra = {}) => ({
   networks, next_ladder_step_min: 15, unlocks_today: 1, ladder_preview: [5, 15, 30, 60, 120],
-  mode: "root", dns_layer_active: true, hosts_layer_active: true, protection: prot(true), ...extra,
+  mode: "root", problems: [], protection: prot(true), limit_max_min: 240, limit_step_min: 5, ...extra,
 });
 
 test("formatting", () => {
@@ -37,13 +37,6 @@ test("progress", () => {
   assert.equal(L.progress(0, 100, -1), 0);
   assert.equal(L.progress(0, 100, 200), 1);
   assert.equal(L.progress(5, 5, 6), 1);
-});
-
-test("colours", () => {
-  assert.equal(L.tileColor(net("x")), "#2a2a2e");
-  assert.equal(L.tileColor(net("reddit")), "#123456");
-  assert.equal(L.inkColor(net("tiktok")), "#25c4d6");
-  assert.equal(L.inkColor(net("reddit")), "#123456");
 });
 
 test("activeNetworks and todayTotals", () => {
@@ -88,17 +81,19 @@ test("cardView per state", () => {
   assert.equal(v.from, 700);
   assert.equal(v.grant, 5);
   assert.equal(L.cardView(w, status([w]), 1).from, 995);
-  assert.equal(L.cardView(b0, status([b0, w])).unlockable, false, "una espera a la vez");
+  assert.equal(L.cardView({ ...b0, can_unlock: false }, status([b0, w])).unlockable, false);
 
-  const u = net("u", { kind: "Unlocked", until: 2000 });
+  const u = net("u", { kind: "Unlocked", until: 2000, grant_min: 5 });
   v = L.cardView(u, status([u]));
   assert.equal(v.cap.tone, "gr");
   assert.equal(v.until, 2000);
+  assert.equal(v.from, 1700);
+  assert.equal(v.grant, 5);
   assert.equal(v.sub, "Desbloqueo temporal");
 
   const off = net("o", { kind: "Allowed", remaining_free_min: 0 }, { usage_today_min: 7 });
   assert.equal(L.cardView(off, status([off], { protection: prot(false) })).sub, "7 min hoy");
-  assert.equal(L.cardView(b0, status([b0], { protection: prot(true, "suave") })).unlockable, false);
+
 });
 
 test("sideStatus", () => {
@@ -111,7 +106,7 @@ test("sideStatus", () => {
   assert.equal(L.sideStatus(net("a", { kind: "Blocked" }), status([], { protection: prot(false) })), null);
 });
 
-test("protectionView and settingsLock", () => {
+test("protectionView", () => {
   const off = L.protectionView(status([], { protection: prot(false, "suave") }));
   assert.equal(off.kind, "off");
   assert.equal(off.mode, "Suave");
@@ -122,19 +117,6 @@ test("protectionView and settingsLock", () => {
   const pend = L.protectionView(status([], { protection: prot(true, "total", 99) }));
   assert.equal(pend.kind, "pending");
   assert.equal(pend.until, 99);
-  assert.equal(L.settingsLock(status([], { protection: prot(false) })), null);
-  assert.equal(L.settingsLock(status([])), "Solicita la desactivación (24 h) para editar");
-  assert.equal(L.settingsLock(status([], { protection: prot(true, "suave") })), "Desactiva el bloqueo para editar");
-  assert.equal(L.ladderAvailable(status([])), true);
-  assert.equal(L.ladderAvailable(status([], { protection: prot(true, "suave") })), false);
-  assert.equal(L.ladderAvailable(status([], { protection: prot(false) })), false);
-});
-
-test("problemNotices only speak on problems", () => {
-  assert.deepEqual(L.problemNotices(status([])), []);
-  assert.equal(L.problemNotices(status([], { dns_layer_active: false })).length, 1);
-  assert.equal(L.problemNotices(status([], { hosts_layer_active: false })).length, 1);
-  assert.equal(L.problemNotices(status([], { mode: "dev", dns_layer_active: false, hosts_layer_active: false })).length, 1);
 });
 
 test("ladderChips", () => {
@@ -160,15 +142,37 @@ test("chartLabel", () => {
   assert.equal(L.chartLabel("2026-11-05", 3, 30), null);
 });
 
-test("stepLimit", () => {
-  assert.equal(L.stepLimit(0, -5), 0);
-  assert.equal(L.stepLimit(10, 5), 15);
-  assert.equal(L.stepLimit(240, 5), 240);
-});
-
 test("parseRoute", () => {
   assert.deepEqual(L.parseRoute(""), { name: "hoy", param: null });
   assert.deepEqual(L.parseRoute("#/red/x%20y"), { name: "red", param: "x y" });
   assert.deepEqual(L.parseRoute("#/nope"), { name: "hoy", param: null });
   assert.deepEqual(L.parseRoute("#/ajustes"), { name: "ajustes", param: null });
+});
+
+test("stepLimit and limitLabel use the daemon's range", () => {
+  const s = status([]);
+  assert.equal(L.stepLimit(s, 0, -1), 0);
+  assert.equal(L.stepLimit(s, 10, 1), 15);
+  assert.equal(L.stepLimit(s, 240, 1), 240);
+  assert.equal(L.stepLimit({ ...s, limit_step_min: 10 }, 10, 1), 20);
+  assert.equal(L.limitLabel(0), "0 min · bloqueada");
+  assert.equal(L.limitLabel(30), "30 min");
+});
+
+test("notices: problems plus dev mode", () => {
+  assert.deepEqual(L.notices(status([])), []);
+  assert.deepEqual(L.notices(status([], { problems: ["p"] })), ["p"]);
+  assert.equal(L.notices(status([], { mode: "dev" })).length, 1);
+});
+
+test("splitQuiet groups silent always-blocked networks", () => {
+  const quiet = net("q", { kind: "Blocked" });
+  const tried = net("t", { kind: "Blocked" }, { blocked_attempts_today: 1 });
+  const used = net("u", { kind: "Blocked" }, { usage_today_min: 3 });
+  const limited = net("l", { kind: "Blocked" }, { limit_min: 10 });
+  const free = net("f", { kind: "Allowed", remaining_free_min: 3 }, { limit_min: 5 });
+  const r = L.splitQuiet(status([quiet, tried, used, limited, free]));
+  assert.deepEqual(r.quiet.map((n) => n.id), ["q"]);
+  assert.deepEqual(r.cards.map((n) => n.id), ["t", "u", "l", "f"]);
+  assert.equal(L.splitQuiet(status([quiet], { protection: prot(false) })).quiet.length, 0);
 });
