@@ -1,0 +1,4 @@
+#!/bin/sh
+# Instala y arranca el servicio con el binario incluido en la app.
+RES="$2/Applications/Distraction Block.app/Contents/Resources"
+exec sh "$RES/service.sh" install "$RES/dblockd"

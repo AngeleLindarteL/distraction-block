@@ -1,0 +1,28 @@
+[package]
+name = "dblock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Distraction Block: lógica de dominio, protocolo IPC y daemon dblockd"
+
+[lib]
+name = "dblock"
+
+[[bin]]
+name = "dblockd"
+path = "src/bin/dblockd.rs"
+
+[features]
+# Exposes the recording `enforce::fake::Fake` system to integration tests.
+testing = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+hickory-proto = { version = "=0.24.4", default-features = false }
+libc = "0.2"
+
+[dev-dependencies]
+dblock = { path = ".", features = ["testing"] }

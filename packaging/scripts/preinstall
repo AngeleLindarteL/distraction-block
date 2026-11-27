@@ -1,0 +1,4 @@
+#!/bin/sh
+# Detiene una versión anterior (restaura la red) antes de copiar archivos.
+sh "$(dirname "$0")/service.sh" stop
+exit 0

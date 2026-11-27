@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Distraction Block",
+  "mainBinaryName": "distraction-block",
+  "version": "0.1.0",
+  "identifier": "com.distractionblock.app",
+  "build": {
+    "frontendDist": "ui",
+    "beforeBuildCommand": "sh -c 'for d in . .. ../..; do if [ -f \"$d/scripts/bundle-daemon.sh\" ]; then exec sh \"$d/scripts/bundle-daemon.sh\"; fi; done; echo bundle-daemon.sh no encontrado >&2; exit 1'"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Distraction Block",
+        "width": 980,
+        "height": 740,
+        "minWidth": 720,
+        "minHeight": 560,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app"
+    ],
+    "category": "Productivity",
+    "copyright": "Distraction Block",
+    "shortDescription": "Bloqueo de redes sociales",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "resources/": ""
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
+}

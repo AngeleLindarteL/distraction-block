@@ -1,0 +1,104 @@
+# Distraction Block
+
+> **English summary.** Distraction Block is a free, open-source macOS app (Apple Silicon, macOS 13+) that blocks social networks system-wide — in every browser and every app — using a local DNS sinkhole, a pf firewall anchor and a managed `/etc/hosts` section, run by a small root daemon (`dblockd`). You choose a daily free allowance per network and a protection mode: **Suave** (an instant on/off switch) or **Total** (turning off takes 24 h; early per-network unlocks cost an escalating wait 5 → 15 → 30 → 60 min…). While protection is on, the rules are read-only. The UI is in Spanish. Install with the unsigned `.pkg` from Releases (right-click → Open). MIT licensed.
+
+Distraction Block bloquea las redes sociales en todo el Mac —en cualquier navegador y en cualquier app— y te deja elegir cuánto tiempo libre quieres al día para cada una.
+
+## Qué hace
+
+- **Bloqueo en todo el sistema**: Instagram, Facebook, Threads, TikTok, X, Reddit, YouTube, Snapchat, LinkedIn, Pinterest, Twitch, Bluesky, Tumblr y los dominios que añadas tú («Personalizado»).
+- **Tiempo libre diario** por red (0, 5, 10, 15, 30, 45, 60, 90 o 120 min). Con 0, la red está siempre bloqueada (valor por defecto). Un minuto cuenta como usado si hubo actividad de esa red durante ese minuto.
+- **Dos modos de protección** (se eligen con la protección desactivada):
+  - **Suave**: un interruptor que activas y desactivas al instante. Sin desbloqueos con espera.
+  - **Total**: activarla es inmediato; desactivarla exige solicitarlo y esperar **24 horas** (se puede cancelar). Mientras está activa puedes pedir desbloqueos por red con **espera creciente** («latencia de desbloqueo»): esperas y luego tienes el mismo tiempo de uso; cada desbloqueo del día alarga el siguiente (5 → 15 → 30 → 60 min y después se duplica). Una espera a la vez; cancelarla no cuesta nada.
+- **Reglas bloqueadas mientras protege**: con la protección activa (en cualquier modo, incluida la espera de 24 h) no se pueden cambiar redes, límites, dominios, la escalera ni el modo. El tema sí.
+- Con la protección **desactivada** no se bloquea nada, pero el uso se sigue midiendo. Tras instalar, empieza desactivada en modo Suave para que configures tus reglas.
+- **Historial** de 7 y 30 días con el tiempo por red y los intentos bloqueados (se guardan 90 días).
+
+## Instalar
+
+### Con el instalador (recomendado)
+
+1. Descarga `DistractionBlock-x.y.z.pkg` desde *Releases*.
+2. El instalador **no está firmado**. Para abrirlo: clic derecho sobre el `.pkg` → **Abrir** → **Abrir**. Si macOS lo bloquea igualmente, ve a **Ajustes del Sistema → Privacidad y seguridad** y pulsa **Abrir igualmente** junto al aviso de Distraction Block.
+3. Sigue los pasos. Se instala la app en `/Applications` y el servicio `dblockd` como LaunchDaemon, que arranca enseguida.
+
+La primera vez que abras la app puede que tengas que repetir el clic derecho → Abrir.
+
+### Desde el código fuente
+
+Requisitos: macOS en Apple Silicon, Rust estable (`rustup`), Xcode Command Line Tools y `cargo install tauri-cli --locked`.
+
+```sh
+sudo ./scripts/install.sh            # compila dblockd y lo instala como servicio
+(cd app && cargo tauri build)        # genera target/release/bundle/macos/Distraction Block.app
+./scripts/package.sh                 # genera el instalador target/pkg/DistractionBlock-x.y.z.pkg
+```
+
+La app también ofrece un botón **Instalar servicio** si no detecta el servicio (pide tu contraseña de administrador).
+
+## Desinstalar
+
+```sh
+sudo ./scripts/uninstall.sh                 # o, sin el código fuente:
+sudo "/Applications/Distraction Block.app/Contents/Resources/service.sh" uninstall
+```
+
+Detiene el servicio (que restaura los DNS originales, el cortafuegos y `/etc/hosts`), borra sus archivos y, como red de seguridad, vuelve a restaurar los DNS guardados, elimina el ancla pf y la sección de `/etc/hosts` y vacía la caché DNS. Usa `--keep-data` para conservar ajustes e historial. Después, arrastra la app a la papelera.
+
+## Cómo funciona
+
+Todo lo hace `dblockd`, un daemon de root (LaunchDaemon `com.distractionblock.dblockd`, registro en `/Library/Logs/DistractionBlock/dblockd.log`):
+
+1. **Sumidero DNS local**: escucha en `127.0.0.1:53` y `[::1]:53`. Solo cuando ya escucha, apunta el DNS de cada servicio de red a `127.0.0.1` (guardando antes los originales, también para sobrevivir a un cierre inesperado) y lo reafirma cada 30 s. Las consultas normales se reenvían sin cambios a los servidores originales (o al DNS de DHCP) más 1.1.1.1 y 9.9.9.9. Las redes bloqueadas reciben `0.0.0.0` / `::` (y una respuesta vacía para HTTPS/SVCB). Las redes permitidas se reenvían con TTL máximo de 30 s para poder medir el uso.
+2. **Anti-evasión**: NXDOMAIN para `use-application-dns.net` (Firefox desactiva su DoH) y `mask.icloud.com` (iCloud Private Relay), y bloqueo de los servidores DNS-over-HTTPS conocidos.
+3. **Cortafuegos pf** (ancla `com.apple/distractionblock`, sin tocar `/etc/pf.conf`): bloquea las IP vistas para dominios con IP propias (Meta, X, `googlevideo.com`, CDN de TikTok) cuando su red se bloquea —cortando también las sesiones abiertas—, DoH/DoT hacia resolutores públicos y el DNS directo que no pase por el filtro.
+4. **/etc/hosts**: una sección gestionada con los dominios bloqueados, como capa adicional.
+5. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba.
+
+La app (Tauri 2) solo habla con el daemon por un socket Unix (`/var/run/dblockd.sock`) usando JSON por líneas.
+
+### Estructura
+
+```
+crates/dblock/        biblioteca única + binario dblockd
+  src/catalog.rs      redes y dominios, coincidencia de subdominios
+  src/settings.rs     ajustes (redes, límites, escalera, dominios)
+  src/rules.rs        máquina de estados pura (protección, límites, escalera, medianoche)
+  src/ipc.rs          protocolo y cliente IPC
+  src/dns.rs          servidor DNS (hickory-proto)
+  src/enforce/        efectos en el sistema tras el trait System (dnsconfig, pf, hosts)
+  src/storage.rs      persistencia atómica en JSON
+  src/daemon.rs       ejecución del daemon
+  tests/              regresión y extremo a extremo (daemon real + DNS falso)
+app/                  app Tauri (capa fina) y su interfaz en app/ui (HTML/CSS/JS sin bundler):
+                      logic.mjs = lógica pura probada; app.js + styles.css = capa visual «Glass»; icons.svg = sprite local
+app/resources/        service.sh (instalación única), plist del LaunchDaemon
+packaging/            instalador .pkg: textos, fondo, scripts pre/postinstall
+scripts/              install.sh, uninstall.sh, package.sh
+```
+
+### Desarrollo
+
+```sh
+cargo run -p dblock --bin dblockd -- --dev   # sin root: DNS en 127.0.0.1:5354, no toca el sistema
+dig @127.0.0.1 -p 5354 instagram.com         # → 0.0.0.0
+DBLOCK_DEV=1 cargo run -p distraction-block  # la app usa /tmp/dblockd-dev.sock
+```
+
+Opciones de prueba: `--dns`, `--socket`, `--state-dir`, `--upstream` y `--minute-secs`. Consulta [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Limitaciones conocidas
+
+- Un administrador puede desinstalarlo o cambiar la red en cualquier momento: es una ayuda para la voluntad, no un control parental.
+- Las VPN y los perfiles DNS cifrados del sistema (MDM, «Private Relay» si no se respeta el aviso, apps con DoH a resolutores no listados) pueden saltarse el filtro DNS; el bloqueo por IP solo cubre dominios con IP propias.
+- Las IP solo se bloquean una vez vistas por el filtro; YouTube, Reddit y otras redes en CDN compartidas dependen solo del DNS (y la caché de las apps puede tardar unos segundos).
+- La medición de uso es aproximada: un minuto con alguna consulta DNS de esa red cuenta como usado, incluidas recargas en segundo plano.
+- Las marcas de las redes se muestran solo para identificarlas.
+- Los dominios compartidos (`fbcdn.net`) solo se bloquean cuando todas sus redes están bloqueadas y no cuentan uso.
+- El instalador y la app no están firmados ni notarizados.
+- Al empaquetar localmente, macOS añade el atributo protegido `com.apple.provenance` y el `.pkg` incluye archivos `._*` inofensivos; en CI (release.yml) no ocurre.
+
+## Licencia y créditos
+
+[MIT](LICENSE). Iconos de [Lucide](https://lucide.dev) (ISC) y logotipos de [Simple Icons](https://simpleicons.org) (CC0), incluidos localmente en `app/ui/icons.svg` (regenerable con `scripts/gen-icons.py`). Ver [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Las marcas pertenecen a sus propietarios.

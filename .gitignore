@@ -1,0 +1,7 @@
+/target
+/.dev-state
+/mutants.out*
+/app/resources/dblockd
+/app/gen
+.DS_Store
+/.claude/settings.local.json
