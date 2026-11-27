@@ -174,5 +174,7 @@ test("splitQuiet groups silent always-blocked networks", () => {
   const r = L.splitQuiet(status([quiet, tried, used, limited, free]));
   assert.deepEqual(r.quiet.map((n) => n.id), ["q"]);
   assert.deepEqual(r.cards.map((n) => n.id), ["t", "u", "l", "f"]);
-  assert.equal(L.splitQuiet(status([quiet], { protection: prot(false) })).quiet.length, 0);
+  const off = L.splitQuiet(status([quiet, used, free], { protection: prot(false) }));
+  assert.deepEqual(off.quiet.map((n) => n.id), ["q", "f"]);
+  assert.deepEqual(off.cards.map((n) => n.id), ["u"]);
 });

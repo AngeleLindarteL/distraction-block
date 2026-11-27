@@ -175,13 +175,18 @@ export function notices(status) {
     : status.problems;
 }
 
-/** Always-blocked networks with nothing to say are grouped in one quiet row. */
+/**
+ * Networks with nothing to say are grouped in one quiet row: while on, the
+ * always-blocked ones without activity; while off, those without usage.
+ */
 export function splitQuiet(status) {
   const cards = [];
   const quiet = [];
   for (const n of activeNetworks(status)) {
-    const silent = status.protection.on && n.state.kind === "Blocked" && n.limit_min === 0
-      && n.usage_today_min === 0 && n.blocked_attempts_today === 0;
+    const idle = n.usage_today_min === 0 && n.blocked_attempts_today === 0;
+    const silent = status.protection.on
+      ? idle && n.state.kind === "Blocked" && n.limit_min === 0
+      : n.usage_today_min === 0;
     (silent ? quiet : cards).push(n);
   }
   return { cards, quiet };

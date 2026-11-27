@@ -13,8 +13,9 @@ exclude_re = [
   "dns.rs:.*(replace|in) (bind|serve|serve_tcp)\\b",
   "daemon.rs:.*(replace|in) bind_ipc\\b",
   "clock.rs:.*(replace|in) sntp_now\\b",
-  # Cadence of the main loop's periodic housekeeping (usage flush every 60 s,
-  # re-assert every 30 s, SNTP every 4 h): running them more or less often is
+  "daemon.rs:.*(replace|in) spawn_sntp\\b",
+  # Cadence of the main loop's periodic housekeeping (save every 60 s, DNS
+  # check every 5 s, upstream refresh every 30 s): running them more or less often is
   # not observable in a test without waiting minutes. What they do is tested.
   "daemon.rs:.*replace (>=|&&) with .* in run\\b",
   # Thin CLI entry point.

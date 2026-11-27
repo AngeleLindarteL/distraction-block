@@ -20,10 +20,11 @@ pub struct TrustedClock {
 }
 
 impl TrustedClock {
-    /// `sntp` wins when available; otherwise never go below the last trusted
-    /// time we persisted, nor below the wall clock.
+    /// `sntp` wins when available. Otherwise the last trusted time we
+    /// persisted (the wall clock may have been moved forward while we were
+    /// down). The wall clock is used only on a fresh install.
     pub fn start(sntp: Option<i64>, wall: i64, last_trusted: Option<i64>, mono: i64) -> Self {
-        let anchor_unix = sntp.unwrap_or_else(|| wall.max(last_trusted.unwrap_or(i64::MIN)));
+        let anchor_unix = sntp.or(last_trusted).unwrap_or(wall);
         Self {
             anchor_unix,
             anchor_mono: mono,
@@ -101,13 +102,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchor_prefers_sntp_then_max_of_wall_and_persisted() {
+    fn anchor_prefers_sntp_then_persisted_and_wall_only_on_fresh_install() {
         assert_eq!(
             TrustedClock::start(Some(500), 900, Some(1000), 0).at(0),
             500
         );
         assert_eq!(TrustedClock::start(None, 900, Some(1000), 0).at(0), 1000);
-        assert_eq!(TrustedClock::start(None, 1200, Some(1000), 0).at(0), 1200);
+        assert_eq!(TrustedClock::start(None, 1200, Some(1000), 0).at(0), 1000);
         assert_eq!(TrustedClock::start(None, 1200, None, 0).at(0), 1200);
     }
 

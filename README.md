@@ -8,7 +8,7 @@ Distraction Block bloquea las redes sociales en todo el Mac —en cualquier nave
 
 - **Bloqueo en todo el sistema**: Instagram, Facebook, Threads, TikTok, X, Reddit, YouTube, Snapchat, LinkedIn, Pinterest, Twitch, Bluesky, Tumblr y los dominios que añadas tú («Personalizado»).
 - **Tiempo libre diario** por red, de 0 a 240 min en pasos de 5 (el rango lo define el servicio y la app lo muestra). Con 0, la red está siempre bloqueada (valor por defecto). Un minuto cuenta como usado si hubo actividad DNS de esa red durante ese minuto: es una medida aproximada.
-- **La hora no se puede trucar**: el servicio usa una hora de confianza (SNTP de `time.apple.com` / `time.google.com`, o la última hora conocida) que avanza con un reloj monótono que sigue contando en reposo. Cambiar la fecha o la zona horaria del Mac no acaba esperas, no completa la desactivación de 24 h ni reinicia los contadores del día (un día nuevo empieza como mucho una vez cada 20 h).
+- **La hora no se puede trucar**: el servicio lleva su propia hora de confianza, que avanza con un reloj monótono que sigue contando en reposo y no cambia aunque cambies la fecha. Al arrancar parte de la última hora de confianza guardada (se guarda al menos cada minuto; la del Mac solo se usa en una instalación nueva) y, en segundo plano, se ajusta por SNTP (`time.apple.com`, `time.google.com`) en cuanto hay red: reintenta cada 30 s y luego se reajusta cada 4 h. Así, adelantar la fecha —aunque reinicies sin red— no acaba esperas, no completa la desactivación de 24 h ni reinicia los contadores del día (un día nuevo empieza como mucho una vez cada 20 h, aunque cambies de zona horaria).
 - **Dos modos de protección** (se eligen con la protección desactivada):
   - **Suave**: un interruptor que activas y desactivas al instante. Sin desbloqueos con espera.
   - **Total**: activarla es inmediato (la app pide confirmación); desactivarla exige solicitarlo y esperar **24 horas** (se puede cancelar). Mientras está activa puedes pedir desbloqueos por red con **espera creciente** («latencia de desbloqueo»): esperas y luego tienes el mismo tiempo de uso; cada desbloqueo del día alarga el siguiente (5 → 15 → 30 → 60 min y después se duplica). Una espera a la vez; cancelarla no cuesta nada.
@@ -51,14 +51,14 @@ Detiene el servicio (que al pararse restaura DNS, cortafuegos, `/etc/hosts` y po
 
 Todo lo hace `dblockd`, un daemon de root (LaunchDaemon `com.distractionblock.dblockd`, registro en `/Library/Logs/DistractionBlock/dblockd.log`):
 
-1. **Sumidero DNS local**: escucha en `127.0.0.1:53` y `[::1]:53`. Solo cuando ya escucha, apunta el DNS de cada servicio de red a `127.0.0.1` (guardando antes los originales, también para sobrevivir a un cierre inesperado) y lo reafirma cada 30 s. Las consultas normales se reenvían sin cambios a los servidores del servicio de red principal (los manuales que tenía antes, luego los de DHCP) y, al final, 1.1.1.1 y 9.9.9.9. Las redes bloqueadas reciben `0.0.0.0` / `::` (y una respuesta vacía para HTTPS/SVCB). Las redes permitidas se reenvían con TTL máximo de 30 s para poder medir el uso.
-2. **Anti-evasión**: NXDOMAIN para `use-application-dns.net` (Firefox desactiva su DoH) y `mask.icloud.com` (iCloud Private Relay), bloqueo de los servidores DNS-over-HTTPS conocidos y políticas de sistema que desactivan el DoH de Chrome, Brave y Edge (`DnsOverHttpsMode = off` en `/Library/Managed Preferences`) y de Firefox (`DNSOverHTTPS` bloqueado en `/Library/Preferences/org.mozilla.firefox`). Se retiran al parar.
+1. **Sumidero DNS local**: escucha en `127.0.0.1:53` y `[::1]:53`. Solo cuando ya escucha, apunta el DNS de cada servicio de red a `127.0.0.1` (guardando antes los originales, también para sobrevivir a un cierre inesperado) y cada 5 s comprueba (con `scutil --dns`) que sigue así; si alguien lo cambió, lo restablece y vacía la caché DNS. Las consultas normales se reenvían sin cambios a los servidores del servicio de red principal (los manuales que tenía antes, luego los de DHCP) y, al final, 1.1.1.1 y 9.9.9.9. Las redes bloqueadas reciben `0.0.0.0` / `::` (y una respuesta vacía para HTTPS/SVCB). Las redes permitidas se reenvían con TTL máximo de 30 s para poder medir el uso.
+2. **Anti-evasión**: NXDOMAIN para `use-application-dns.net` (Firefox desactiva su DoH) y `mask.icloud.com` (iCloud Private Relay), bloqueo de los servidores DNS-over-HTTPS conocidos y mientras la protección está activa, políticas de sistema en `/Library/Managed Preferences` que desactivan el DoH de los navegadores: `DnsOverHttpsMode = off` para Chrome (y Beta, Dev, Canary), Chromium, Brave, Edge y Vivaldi, y `DNSOverHTTPS` bloqueado para Firefox. Solo se escriben las claves que no tienen ya ese valor y solo se borran las que se escribieron (no se tocan políticas previas de MDM). Opera y Arc no documentan soporte de estas políticas y no se cubren. Al desactivar la protección se retiran, así que el navegador no muestra «gestionado por tu organización».
 3. **Cortafuegos pf** (ancla `com.apple/distractionblock`, sin tocar `/etc/pf.conf`):
-   - tabla permanente `<db_blocked>`: IP de dominios con IP propias (Meta, X, `googlevideo.com`, CDN de TikTok) mientras su red está bloqueada;
-   - tabla transitoria `<db_cut>`: al bloquearse una red, durante 60 s se rechazan las IP vistas para sus demás dominios en los últimos 10 min, para cortar conexiones ya abiertas. **Riesgo**: si otra web comparte esa IP (CDN), puede fallar durante esos 60 s;
-   - DoH (443/853) hacia resolutores públicos y DNS-over-TLS (853).
+   - tabla `<db_blocked>`: IP de dominios con IP propias (Meta, X, `googlevideo.com`, CDN de TikTok) mientras su red está bloqueada; las sesiones abiertas con ellas se cortan al momento. En redes servidas desde CDN compartidas (YouTube web, Reddit, LinkedIn…) solo se bloquea el DNS: una pestaña ya abierta puede seguir funcionando hasta que el navegador vuelva a conectar;
+   - DoH (443/853) hacia resolutores públicos y DNS-over-TLS (853);
+   - mientras el filtro DNS funciona, el resolutor del sistema (`_mdnsresponder`) solo puede enviar DNS a `127.0.0.1` y a los resolutores con dominio propio (p. ej. el DNS dividido de una VPN, leídos de `scutil --dns`). Así, poner `8.8.8.8` en Ajustes del Sistema no se salta el filtro. Si pf rechaza esa regla, se avisa en la app.
    Las IP se reaprenden tras reiniciar (no se guardan) y se olvidan al cambiar de día salvo las que mantienen un bloqueo.
-4. **/etc/hosts**: una sección gestionada con los dominios bloqueados y sus prefijos habituales (`www.`, `m.`, `mobile.`, `old.`, `new.`, `mbasic.`, `music.`). Si el archivo no se puede leer, no se toca.
+4. **/etc/hosts**: una sección gestionada con los dominios bloqueados y sus prefijos habituales (`www.`, `m.`, `mobile.`, `old.`, `new.`, `mbasic.`, `music.`, `np.`, `touch.`). Si el archivo no se puede leer, no se toca.
 5. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba. Los fallos de cualquier capa (puerto 53 ocupado, `networksetup`, pf, `/etc/hosts`, políticas) se muestran en la app.
 
 La app (Tauri 2) solo habla con el daemon por un socket Unix (`/var/run/dblockd.sock`) usando JSON por líneas.
@@ -71,7 +71,7 @@ crates/dblock/        biblioteca única + binario dblockd
   src/settings.rs     ajustes (redes, límites, escalera, dominios)
   src/rules.rs        máquina de estados pura (protección, límites, escalera, medianoche)
   src/clock.rs        hora de confianza (SNTP + reloj monótono)
-  src/ips.rs          IP vistas por dominio (tabla permanente y corte transitorio)
+  src/ips.rs          IP vistas para dominios con IP propias (tabla de pf)
   src/ipc.rs          protocolo y cliente IPC
   src/dns.rs          servidor DNS (hickory-proto)
   src/enforce/        efectos en el sistema tras el trait System (dnsconfig, pf, hosts, browsers)
@@ -98,8 +98,9 @@ Opciones de prueba: `--dns`, `--socket`, `--state-dir`, `--upstream` y `--minute
 ## Limitaciones conocidas
 
 - Un administrador puede desinstalarlo o cambiar la red en cualquier momento: es una ayuda para la voluntad, no un control parental.
-- Las VPN y los perfiles DNS cifrados del sistema (MDM, «Private Relay» si no se respeta el aviso, apps con DoH a resolutores no listados) pueden saltarse el filtro DNS; el bloqueo por IP solo cubre dominios con IP propias.
-- Las IP solo se bloquean una vez vistas por el filtro; YouTube, Reddit y otras redes en CDN compartidas dependen solo del DNS (y la caché de las apps puede tardar unos segundos).
+- Las VPN de túnel completo y los perfiles DNS cifrados del sistema (MDM, «Private Relay» si no se respeta el aviso, apps con DoH a resolutores no listados) pueden saltarse el filtro DNS; el bloqueo por IP solo cubre dominios con IP propias.
+- Las IP solo se bloquean una vez vistas por el filtro; YouTube, Reddit y otras redes en CDN compartidas dependen solo del DNS, así que una sesión ya abierta puede durar hasta que el navegador reconecte.
+- Portales cautivos (Wi-Fi de hoteles o aeropuertos): el asistente de macOS hace consultas DNS «con ámbito» al servidor de la red, que la regla de pf bloquea; si el portal no aparece, desactiva la protección un momento (modo Suave) para iniciar sesión.
 - La medición de uso es aproximada: un minuto con alguna consulta DNS de esa red cuenta como usado, incluidas recargas en segundo plano.
 - Las marcas de las redes se muestran solo para identificarlas.
 - Los dominios compartidos (`fbcdn.net`) solo se bloquean cuando todas sus redes están bloqueadas y no cuentan uso.

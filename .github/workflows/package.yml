@@ -1,0 +1,28 @@
+name: Package
+
+# Reusable: builds the unsigned .pkg and uploads it as the `pkg` artifact.
+on:
+  workflow_call:
+
+jobs:
+  pkg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Caché de tauri-cli
+        id: tauri-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}
+      - name: tauri-cli
+        if: steps.tauri-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --locked --version "^2"
+      - name: Construir instalador
+        run: ./scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg
+          path: target/pkg/*.pkg

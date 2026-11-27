@@ -4,7 +4,7 @@ use crate::clock::{local_clock, monotonic_secs, sntp_now, TrustedClock};
 use crate::dns;
 use crate::enforce::{browsers, dnsconfig, flush_dns_cache, hosts, pf, System};
 use crate::ipc::{DaemonMode, Request, Response, Status, MAX_LINE};
-use crate::ips::{SeenIps, CUT_SECS};
+use crate::ips::SeenIps;
 use crate::rules::{Clock, Engine, Verdict};
 use crate::settings::Settings;
 use crate::storage::{DaemonState, Store};
@@ -19,8 +19,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
 
-/// How often the trusted clock re-anchors to SNTP.
+/// SNTP: retry until the first success, then re-anchor periodically.
+const SNTP_RETRY: Duration = Duration::from_secs(30);
 const SNTP_RESYNC: Duration = Duration::from_secs(4 * 3600);
+/// Cheap check that system DNS still points at us.
+const DNS_CHECK: Duration = Duration::from_secs(5);
 
 pub struct Config {
     pub mode: DaemonMode,
@@ -48,6 +51,7 @@ struct Failures {
     dns_bind: bool,
     dns_config: bool,
     pf: bool,
+    dns_guard: bool,
     hosts: bool,
     browsers: bool,
 }
@@ -64,6 +68,7 @@ impl Failures {
                 "No se pudo configurar el DNS del sistema: el bloqueo es incompleto.",
             ),
             (self.pf, "No se pudo cargar el cortafuegos (pf)."),
+            (self.dns_guard, "pf rechazó la regla que impide cambiar el DNS: cambiarlo a mano puede saltarse el filtro."),
             (self.hosts, "No se pudo actualizar /etc/hosts."),
             (
                 self.browsers,
@@ -92,14 +97,14 @@ pub struct Shared {
     fixed_upstreams: Vec<SocketAddr>,
     inner: Mutex<Inner>,
     seen: Mutex<SeenIps>,
-    /// IPs in the transient cut table and when they leave it.
-    cut: Mutex<Vec<(IpAddr, i64)>>,
+    /// Domain-scoped resolvers currently allowed by the pf DNS guard.
+    dns_allow: Mutex<Vec<IpAddr>>,
+    /// Whether browser policies are currently applied (None = unknown).
+    browsers_on: Mutex<Option<bool>>,
     upstreams: RwLock<Vec<SocketAddr>>,
     usage_dirty: AtomicBool,
     notify: Notify,
     failures: Mutex<Failures>,
-    /// Serializes snapshot + write of the state files.
-    save_lock: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,11 +118,11 @@ impl Inner {
 }
 
 impl Shared {
-    fn new(cfg: Config, store: Store, sntp: Option<i64>) -> Self {
+    fn new(cfg: Config, store: Store) -> Self {
         let settings: Settings = store.load("settings.json");
         let dstate: DaemonState = store.load("state.json");
         let wall = chrono::Utc::now().timestamp();
-        let clock = TrustedClock::start(sntp, wall, dstate.trusted_ts, monotonic_secs());
+        let clock = TrustedClock::start(None, wall, dstate.trusted_ts, monotonic_secs());
         let engine = Engine::new(settings, dstate.engine.clone(), store.load("usage.json"))
             .with_minute_secs(cfg.minute_secs);
         Self {
@@ -132,15 +137,16 @@ impl Shared {
                 clock,
             }),
             seen: Mutex::new(SeenIps::default()),
-            cut: Mutex::new(Vec::new()),
+            dns_allow: Mutex::new(Vec::new()),
+            browsers_on: Mutex::new(None),
             upstreams: RwLock::new(vec![]),
             usage_dirty: AtomicBool::new(false),
             notify: Notify::new(),
             failures: Mutex::new(Failures::default()),
-            save_lock: Mutex::new(()),
         }
     }
 
+    #[cfg(test)]
     fn now(&self) -> Clock {
         lock(&self.inner).now()
     }
@@ -158,8 +164,9 @@ impl Shared {
     }
 
     pub(crate) fn record_ips(&self, domain: &str, dedicated: bool, ips: &[IpAddr]) {
-        let now = self.now().ts;
-        lock(&self.seen).record(domain, dedicated, ips, now);
+        if dedicated {
+            lock(&self.seen).record(domain, ips);
+        }
     }
 
     pub(crate) fn upstreams(&self) -> Vec<SocketAddr> {
@@ -182,24 +189,27 @@ impl Shared {
         f(&mut lock(&self.failures));
     }
 
-    /// Writes settings + state. One writer at a time, always the latest data.
+    /// Writes settings + state (snapshot taken under the store lock, so the
+    /// latest data always lands last).
     fn save_state(&self) {
-        let _guard = lock(&self.save_lock);
-        let (settings, state) = {
-            let mut g = lock(&self.inner);
-            let ts = g.now().ts;
-            g.dstate.engine = g.engine.state.clone();
-            g.dstate.trusted_ts = Some(ts);
-            (g.engine.settings.clone(), g.dstate.clone())
-        };
-        self.store.save("settings.json", &settings);
-        self.store.save("state.json", &state);
+        self.store.transaction(|w| {
+            let (settings, state) = {
+                let mut g = lock(&self.inner);
+                let ts = g.now().ts;
+                g.dstate.engine = g.engine.state.clone();
+                g.dstate.trusted_ts = Some(ts);
+                (g.engine.settings.clone(), g.dstate.clone())
+            };
+            let _ = w.write("settings.json", &settings);
+            let _ = w.write("state.json", &state);
+        });
     }
 
     fn save_usage(&self) {
-        let _guard = lock(&self.save_lock);
-        let history = lock(&self.inner).engine.history.clone();
-        self.store.save("usage.json", &history);
+        self.store.transaction(|w| {
+            let history = lock(&self.inner).engine.history.clone();
+            let _ = w.write("usage.json", &history);
+        });
         self.usage_dirty.store(false, Ordering::Relaxed);
     }
 
@@ -212,7 +222,7 @@ impl Shared {
         Snapshot { domains, ips }
     }
 
-    /// Hosts, pf tables (permanent + transient cut), then DNS cache flush.
+    /// Hosts, pf table, then DNS cache flush.
     fn apply(&self, old: &Snapshot, new: &Snapshot) {
         let hosts_ok = hosts::apply(&*self.sys, &self.hosts_path, &new.domains)
             .map_err(|e| crate::log!("no se pudo actualizar /etc/hosts: {e}"))
@@ -220,20 +230,12 @@ impl Shared {
         self.set_failure(|f| f.hosts = !hosts_ok);
         let added: Vec<IpAddr> = new.ips.difference(&old.ips).copied().collect();
         let removed: Vec<IpAddr> = old.ips.difference(&new.ips).copied().collect();
-        pf::update_table(&*self.sys, pf::TABLE, &added, &removed);
-        let newly: BTreeSet<String> = new.domains.difference(&old.domains).cloned().collect();
-        let now = self.now().ts;
-        let cut = lock(&self.seen).cut_candidates(&newly, now);
-        if !cut.is_empty() {
-            pf::update_table(&*self.sys, pf::CUT_TABLE, &cut, &[]);
-            lock(&self.cut).extend(cut.iter().map(|ip| (*ip, now + CUT_SECS)));
-        }
+        pf::update_table(&*self.sys, &added, &removed);
         flush_dns_cache(&*self.sys);
         crate::log!(
-            "bloqueo aplicado: {} dominios, {} IPs, {} cortes",
+            "bloqueo aplicado: {} dominios, {} IPs",
             new.domains.len(),
-            new.ips.len(),
-            cut.len()
+            new.ips.len()
         );
     }
 
@@ -243,20 +245,6 @@ impl Shared {
         if today != *seen_day {
             *seen_day = today;
             lock(&self.seen).prune(blocked);
-        }
-    }
-
-    /// Removes expired entries from the transient cut table.
-    fn expire_cuts(&self) {
-        let now = self.now().ts;
-        let expired: Vec<IpAddr> = {
-            let mut c = lock(&self.cut);
-            let (gone, keep): (Vec<_>, Vec<_>) = c.drain(..).partition(|(_, until)| *until <= now);
-            *c = keep;
-            gone.into_iter().map(|(ip, _)| ip).collect()
-        };
-        if !expired.is_empty() {
-            pf::update_table(&*self.sys, pf::CUT_TABLE, &[], &expired);
         }
     }
 
@@ -275,19 +263,65 @@ impl Shared {
         }
     }
 
-    /// Points system DNS at us and (re)applies browser policies.
-    fn assert_system(&self) {
+    /// Points every network service's DNS at us. Returns whether anything
+    /// changed (the caller then flushes the DNS cache).
+    fn assert_dns(&self) -> bool {
         let mut backup = lock(&self.inner).dstate.dns.clone();
-        let ok = dnsconfig::assert_override(&*self.sys, &mut backup, |b| {
+        let out = dnsconfig::assert_override(&*self.sys, &mut backup, |b| {
             lock(&self.inner).dstate.dns = b.clone();
             self.save_state();
         });
         lock(&self.inner).dstate.dns = backup;
-        let browsers_ok = browsers::apply(&*self.sys);
-        self.set_failure(|f| {
-            f.dns_config = !ok;
-            f.browsers = !browsers_ok;
-        });
+        self.set_failure(|f| f.dns_config = !out.ok);
+        out.changed
+    }
+
+    /// Cheap periodic check (`scutil --dns`): keeps the pf DNS allow-list in
+    /// sync with domain-scoped resolvers and re-asserts our DNS if normal
+    /// lookups would go elsewhere, flushing the cache when it had to fix it.
+    fn check_dns(&self, guard: bool) {
+        let Some(out) = self.sys.query("scutil", &["--dns"]) else {
+            return;
+        };
+        let r = dnsconfig::parse_scutil_dns(&out.stdout);
+        if guard {
+            let mut allow = lock(&self.dns_allow);
+            if *allow != r.supplemental {
+                pf::set_dns_allow(&*self.sys, &r.supplemental);
+                allow.clone_from(&r.supplemental);
+            }
+        }
+        if r.bypassed() && self.assert_dns() {
+            flush_dns_cache(&*self.sys);
+        }
+    }
+
+    /// Browser DoH policies follow protection: applied when it turns on,
+    /// removed when it turns off (and at start-up if left over).
+    fn sync_browsers(&self) {
+        let on = lock(&self.inner).engine.state.protection.on;
+        let mut cur = lock(&self.browsers_on);
+        if *cur == Some(on) {
+            return;
+        }
+        if on {
+            let (ok, written) = browsers::apply(&*self.sys);
+            let mut g = lock(&self.inner);
+            for k in written {
+                if !g.dstate.browser_keys.contains(&k) {
+                    g.dstate.browser_keys.push(k);
+                }
+            }
+            drop(g);
+            self.set_failure(|f| f.browsers = !ok);
+        } else {
+            let keys = std::mem::take(&mut lock(&self.inner).dstate.browser_keys);
+            browsers::remove(&*self.sys, &keys);
+            self.set_failure(|f| f.browsers = false);
+        }
+        *cur = Some(on);
+        drop(cur);
+        self.save_state();
     }
 
     fn handle(&self, req: Request) -> Response {
@@ -331,7 +365,7 @@ pub fn restore_system(sys: &dyn System, state: &mut DaemonState, hosts_path: &Pa
     if let Err(e) = hosts::apply(sys, hosts_path, &BTreeSet::new()) {
         crate::log!("no se pudo limpiar /etc/hosts: {e}");
     }
-    browsers::remove(sys);
+    browsers::remove(sys, &std::mem::take(&mut state.browser_keys));
     flush_dns_cache(sys);
 }
 
@@ -342,7 +376,9 @@ pub fn restore_from_disk(sys: &dyn System, state_dir: &Path, hosts_path: &Path) 
     };
     let mut state: DaemonState = store.load("state.json");
     restore_system(sys, &mut state, hosts_path);
-    store.save("state.json", &state);
+    // Uninstalling must never leave a service without internet.
+    dnsconfig::reset_orphans(sys);
+    let _ = store.save("state.json", &state);
     crate::log!("configuración del sistema restaurada");
     0
 }
@@ -408,6 +444,24 @@ async fn blocking(shared: &Arc<Shared>, f: impl FnOnce(&Shared) + Send + 'static
     let _ = tokio::task::spawn_blocking(move || f(&s)).await;
 }
 
+/// Re-anchors the trusted clock with SNTP: every `SNTP_RETRY` until the
+/// first success, then every `SNTP_RESYNC`. Never blocks start-up.
+fn spawn_sntp(shared: Arc<Shared>) {
+    tokio::spawn(async move {
+        loop {
+            let t = tokio::task::spawn_blocking(sntp_now).await.ok().flatten();
+            let wait = match t {
+                Some(t) => {
+                    lock(&shared.inner).clock.resync(t, monotonic_secs());
+                    SNTP_RESYNC
+                }
+                None => SNTP_RETRY,
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
 /// Runs the daemon until SIGTERM/SIGINT. Returns the process exit code.
 pub async fn run(cfg: Config) -> i32 {
     let store = match Store::new(cfg.state_dir.clone()) {
@@ -418,23 +472,10 @@ pub async fn run(cfg: Config) -> i32 {
         }
     };
     let use_sntp = cfg.sntp;
-    let sntp = if use_sntp {
-        tokio::task::spawn_blocking(sntp_now).await.ok().flatten()
-    } else {
-        None
-    };
     let socket = cfg.socket.clone();
     let dns_addrs = cfg.dns_addrs.clone();
-    let shared = Arc::new(Shared::new(cfg, store, sntp));
-    crate::log!(
-        "dblockd iniciado ({:?}); hora {}",
-        shared.mode,
-        if sntp.is_some() {
-            "SNTP"
-        } else {
-            "local acotada"
-        }
-    );
+    let shared = Arc::new(Shared::new(cfg, store));
+    crate::log!("dblockd iniciado ({:?})", shared.mode);
     if lock(&shared.inner).dstate.dns.overridden {
         crate::log!("cierre inesperado detectado: se conservan los DNS originales guardados");
     }
@@ -447,24 +488,37 @@ pub async fn run(cfg: Config) -> i32 {
     if dns_ok {
         dns::serve(shared.clone(), listeners);
         blocking(&shared, |s| {
-            s.assert_system();
+            s.assert_dns();
             s.refresh_upstreams();
         })
         .await;
     } else {
         crate::log!("no se pudo abrir el puerto DNS: la configuración DNS no se modifica");
     }
+    if use_sntp {
+        spawn_sntp(shared.clone());
+    }
 
-    // 2. pf (releasing a token left by a crash first).
-    blocking(&shared, |s| {
-        let old = lock(&s.inner).dstate.pf_token.take();
-        pf::unload(&*s.sys, old.as_deref());
-        let token = pf::load(&*s.sys, &s.store.dir);
-        s.set_failure(|f| f.pf = token.is_none());
-        lock(&s.inner).dstate.pf_token = token;
-        s.save_state();
-    })
-    .await;
+    // 2. pf (releasing a token left by a crash first). The DNS guard only
+    //    makes sense while our listener answers.
+    let guard = {
+        let s = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let old = lock(&s.inner).dstate.pf_token.take();
+            pf::unload(&*s.sys, old.as_deref());
+            let loaded = pf::load(&*s.sys, &s.store.dir, dns_ok);
+            let guard = loaded.as_ref().is_some_and(|l| l.dns_guard);
+            s.set_failure(|f| {
+                f.pf = loaded.is_none();
+                f.dns_guard = dns_ok && loaded.is_some() && !guard;
+            });
+            lock(&s.inner).dstate.pf_token = loaded.map(|l| l.token);
+            s.save_state();
+            guard
+        })
+        .await
+        .unwrap_or(false)
+    };
 
     // 3. IPC.
     match bind_ipc(&socket) {
@@ -489,9 +543,9 @@ pub async fn run(cfg: Config) -> i32 {
     };
     let mut applied: Option<Snapshot> = None;
     let mut day = lock(&shared.inner).engine.state.day;
-    let mut last_usage_save = Instant::now();
-    let mut last_reassert = Instant::now();
-    let mut last_sntp = Instant::now();
+    let mut last_save = Instant::now();
+    let mut last_dns_check = Instant::now();
+    let mut last_upstreams = Instant::now();
     loop {
         tokio::select! {
             _ = sigterm.recv() => break,
@@ -515,35 +569,25 @@ pub async fn run(cfg: Config) -> i32 {
             blocking(&shared, move |s| s.apply(&old, &new)).await;
             applied = Some(snap);
         }
-        blocking(&shared, |s| s.expire_cuts()).await;
-        if last_usage_save.elapsed() >= Duration::from_secs(60)
-            && shared.usage_dirty.load(Ordering::Relaxed)
-        {
-            last_usage_save = Instant::now();
+        blocking(&shared, |s| s.sync_browsers()).await;
+        // Persist at least every minute (also keeps the trusted time fresh).
+        if last_save.elapsed() >= Duration::from_secs(60) {
+            last_save = Instant::now();
             blocking(&shared, |s| {
-                s.save_usage();
+                if s.usage_dirty.load(Ordering::Relaxed) {
+                    s.save_usage();
+                }
                 s.save_state();
             })
             .await;
         }
-        if last_reassert.elapsed() >= Duration::from_secs(30) {
-            last_reassert = Instant::now();
-            blocking(&shared, move |s| {
-                if dns_ok {
-                    s.assert_system();
-                }
-                s.refresh_upstreams();
-            })
-            .await;
+        if dns_ok && last_dns_check.elapsed() >= DNS_CHECK {
+            last_dns_check = Instant::now();
+            blocking(&shared, move |s| s.check_dns(guard)).await;
         }
-        if use_sntp && last_sntp.elapsed() >= SNTP_RESYNC {
-            last_sntp = Instant::now();
-            blocking(&shared, |s| {
-                if let Some(t) = sntp_now() {
-                    lock(&s.inner).clock.resync(t, monotonic_secs());
-                }
-            })
-            .await;
+        if last_upstreams.elapsed() >= Duration::from_secs(30) {
+            last_upstreams = Instant::now();
+            blocking(&shared, |s| s.refresh_upstreams()).await;
         }
     }
 
@@ -585,21 +629,12 @@ mod tests {
             minute_secs: 60,
             sntp: false,
         };
-        (Shared::new(cfg, store, Some(1_800_000_000)), fake, dir)
+        (Shared::new(cfg, store), fake, dir)
     }
 
     #[test]
-    fn snapshot_and_apply_drive_hosts_pf_and_cut() {
+    fn snapshot_and_apply_drive_hosts_and_pf() {
         let (s, fake, dir) = shared("apply");
-        let calls = |_: &Shared| fake.calls.lock().unwrap().clone();
-        let files = |_: &Shared| {
-            fake.files
-                .lock()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
         assert!(s.snapshot().domains.is_empty(), "off: nothing blocked");
         s.record_ips("x.com", true, &["10.0.0.4".parse().unwrap()]);
         s.record_ips("reddit.com", false, &["10.0.0.1".parse().unwrap()]);
@@ -611,27 +646,24 @@ mod tests {
             Response::Status(_)
         ));
         let snap = s.snapshot();
-        assert!(snap.domains.contains("x.com"));
-        assert_eq!(snap.ips, ["10.0.0.4".parse().unwrap()].into());
+        assert!(snap.domains.contains("x.com") && snap.domains.contains("reddit.com"));
+        assert_eq!(
+            snap.ips,
+            ["10.0.0.4".parse().unwrap()].into(),
+            "only dedicated IPs"
+        );
         s.apply(&Snapshot::default(), &snap);
-        let c = calls(&s);
+        let c = fake.calls.lock().unwrap().clone();
         assert!(c
             .iter()
             .any(|c| c.ends_with("-t db_blocked -T add 10.0.0.4")));
-        assert!(c.iter().any(|c| c.ends_with("-t db_cut -T add 10.0.0.1")));
         assert!(c.iter().any(|c| c == "dscacheutil -flushcache"));
-        assert!(files(&s).iter().any(|f| f.ends_with("/hosts")));
-        assert_eq!(lock(&s.cut).len(), 1);
-        let until = lock(&s.cut)[0].1;
-        assert!((until - s.now().ts - CUT_SECS).abs() <= 1);
-        s.expire_cuts();
-        assert_eq!(lock(&s.cut).len(), 1, "cut lasts CUT_SECS");
-        lock(&s.cut)[0].1 = 0;
-        s.expire_cuts();
-        assert!(lock(&s.cut).is_empty());
-        assert!(calls(&s)
-            .iter()
-            .any(|c| c.ends_with("-t db_cut -T delete 10.0.0.1")));
+        assert!(fake
+            .files
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|f| f.ends_with("/hosts")));
         assert!(s.status().problems.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -674,10 +706,11 @@ mod tests {
             dns_bind: true,
             dns_config: true,
             pf: true,
+            dns_guard: true,
             hosts: true,
             browsers: true,
         };
-        assert_eq!(all.messages().len(), 5);
+        assert_eq!(all.messages().len(), 6);
         assert!(Failures::default().messages().is_empty());
         let one = Failures {
             browsers: true,
@@ -713,10 +746,7 @@ mod tests {
         s.save_state();
         let st: DaemonState = s.store.load("state.json");
         assert!(st.engine.protection.on);
-        assert_eq!(
-            st.trusted_ts,
-            Some(s.now().ts).filter(|t| *t >= 1_800_000_000)
-        );
+        assert_eq!(st.trusted_ts, Some(s.now().ts));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -733,6 +763,7 @@ mod tests {
             .insert("Wi-Fi".into(), vec!["8.8.8.8".into()]);
         st.dns.overridden = true;
         st.pf_token = Some("9".into());
+        st.browser_keys = vec![("/L/M/com.google.Chrome".into(), "DnsOverHttpsMode".into())];
         let hosts = std::env::temp_dir().join(format!("dbd-restore-{}", std::process::id()));
         std::fs::write(
             &hosts,
@@ -744,7 +775,8 @@ mod tests {
         assert!(st.pf_token.is_none() && !st.dns.overridden);
         let c = f.calls.lock().unwrap().clone();
         assert!(c.contains(&"pfctl -X 9".to_string()));
-        assert!(c.iter().any(|c| c.starts_with("defaults delete")));
+        assert!(c.contains(&"defaults delete /L/M/com.google.Chrome DnsOverHttpsMode".to_string()));
+        assert!(st.browser_keys.is_empty());
         assert_eq!(
             f.files.lock().unwrap()[&hosts.display().to_string()],
             b"a\n"
@@ -755,33 +787,30 @@ mod tests {
     #[test]
     fn constants() {
         assert_eq!(SNTP_RESYNC.as_secs(), 4 * 3600);
+        assert_eq!(SNTP_RETRY.as_secs(), 30);
+        assert_eq!(DNS_CHECK.as_secs(), 5);
     }
 
     #[test]
-    fn assert_system_sets_dns_policies_and_reports_failures() {
+    fn assert_dns_sets_dns_and_reports_failures() {
         let (s, fake, dir) = shared("assert");
         fake.dns
             .lock()
             .unwrap()
             .insert("Wi-Fi".into(), vec!["1.1.1.1".into()]);
-        s.assert_system();
+        assert!(s.assert_dns());
+        assert!(!s.assert_dns(), "second pass changes nothing");
         assert_eq!(fake.dns.lock().unwrap()["Wi-Fi"], vec!["127.0.0.1"]);
         assert_eq!(
             lock(&s.inner).dstate.dns.originals["Wi-Fi"],
             vec!["1.1.1.1"]
         );
-        assert!(fake
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.contains("DnsOverHttpsMode")));
         assert!(s.status().problems.is_empty());
         let _ = std::fs::remove_dir_all(dir);
 
-        let (s, fake, dir) = shared("assert-fail");
+        let (s, _fake, dir) = shared("assert-fail");
         let failing = Arc::new(Fake {
-            fail_cmds: vec!["networksetup".into(), "defaults".into()],
+            fail_cmds: vec!["networksetup".into()],
             ..Default::default()
         });
         failing
@@ -789,36 +818,149 @@ mod tests {
             .lock()
             .unwrap()
             .insert("Wi-Fi".into(), vec!["1.1.1.1".into()]);
-        drop(fake);
         let s = Shared {
             sys: Box::new(failing),
             ..s
         };
-        s.assert_system();
-        let p = s.status().problems;
-        assert!(p.iter().any(|m| m.contains("DNS del sistema")));
-        assert!(p.iter().any(|m| m.contains("navegadores")));
+        assert!(!s.assert_dns());
+        assert!(s
+            .status()
+            .problems
+            .iter()
+            .any(|m| m.contains("DNS del sistema")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn check_dns_reasserts_flushes_and_syncs_allow_list() {
+        let (s, _fake, dir) = shared("check");
+        let scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 8.8.8.8\n\nresolver #2\n  domain : corp\n  nameserver[0] : 10.8.0.1\n";
+        let fake2 = Arc::new(Fake {
+            canned: [("scutil --dns".to_string(), scutil.to_string())].into(),
+            ..Default::default()
+        });
+        fake2
+            .dns
+            .lock()
+            .unwrap()
+            .insert("Wi-Fi".into(), vec!["8.8.8.8".into()]);
+        let s = Shared {
+            sys: Box::new(fake2.clone()),
+            ..s
+        };
+        s.check_dns(true);
+        let c = fake2.calls.lock().unwrap().clone();
+        assert!(c
+            .iter()
+            .any(|c| c.ends_with("-t db_dns_allow -T replace 127.0.0.1 ::1 10.8.0.1")));
+        assert!(c
+            .iter()
+            .any(|c| c == "networksetup -setdnsservers Wi-Fi 127.0.0.1"));
+        assert!(c.iter().any(|c| c == "dscacheutil -flushcache"));
+        let n = c.len();
+        // Allow-list unchanged and DNS already ours: nothing written, no flush.
+        s.check_dns(true);
+        let c = fake2.calls.lock().unwrap().clone();
+        assert!(!c[n..]
+            .iter()
+            .any(|c| c.contains("db_dns_allow") || c.contains("flushcache")));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Without the guard the allow-list is never touched.
+        let (s, _fake, dir) = shared("check-noguard");
+        let fake3 = Arc::new(Fake {
+            canned: [("scutil --dns".to_string(), scutil.to_string())].into(),
+            ..Default::default()
+        });
+        let s = Shared {
+            sys: Box::new(fake3.clone()),
+            ..s
+        };
+        s.check_dns(false);
+        assert!(!fake3
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("db_dns_allow")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn browser_policies_follow_protection() {
+        let (s, fake, dir) = shared("browsers");
+        let count = |p: &str| {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.starts_with(p))
+                .count()
+        };
+        s.sync_browsers();
+        assert_eq!(count("defaults write"), 0, "off: no policies");
+        s.handle(Request::SetProtection {
+            on: true,
+            mode: Mode::Suave,
+        });
+        s.sync_browsers();
+        let writes = count("defaults write");
+        assert!(writes > 0);
+        assert_eq!(lock(&s.inner).dstate.browser_keys.len(), writes);
+        s.sync_browsers();
+        assert_eq!(count("defaults write"), writes, "not re-applied while on");
+        s.handle(Request::SetProtection {
+            on: false,
+            mode: Mode::Suave,
+        });
+        s.sync_browsers();
+        assert_eq!(count("defaults delete"), writes);
+        assert!(lock(&s.inner).dstate.browser_keys.is_empty());
+        assert!(s.status().problems.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (s, _fake, dir) = shared("browsers-fail");
+        let failing = Arc::new(Fake {
+            fail_cmds: vec!["defaults".into()],
+            ..Default::default()
+        });
+        let s = Shared {
+            sys: Box::new(failing),
+            ..s
+        };
+        s.handle(Request::SetProtection {
+            on: true,
+            mode: Mode::Suave,
+        });
+        s.sync_browsers();
+        assert!(s
+            .status()
+            .problems
+            .iter()
+            .any(|m| m.contains("navegadores")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn roll_day_prunes_only_on_change() {
         let (s, _fake, dir) = shared("roll");
-        s.record_ips("reddit.com", false, &["10.0.0.1".parse().unwrap()]);
+        let ip: IpAddr = "10.0.0.4".parse().unwrap();
+        s.record_ips("x.com", true, &[ip]);
+        let blocked: BTreeSet<String> = ["x.com".to_string()].into();
         let mut seen = lock(&s.inner).engine.state.day;
         s.roll_day(&mut seen, &BTreeSet::new());
         assert_eq!(
-            lock(&s.seen)
-                .cut_candidates(&["reddit.com".to_string()].into(), s.now().ts)
-                .len(),
-            1
+            lock(&s.seen).blocked_ips(&blocked).len(),
+            1,
+            "same day: kept"
         );
         let mut stale = Some(chrono::NaiveDate::MIN);
         s.roll_day(&mut stale, &BTreeSet::new());
         assert_eq!(stale, lock(&s.inner).engine.state.day);
-        assert!(lock(&s.seen)
-            .cut_candidates(&["reddit.com".to_string()].into(), s.now().ts)
-            .is_empty());
+        assert!(
+            lock(&s.seen).blocked_ips(&blocked).is_empty(),
+            "new day: pruned"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -831,7 +973,7 @@ mod tests {
             pf_token: Some("5".into()),
             ..Default::default()
         };
-        store.save("state.json", &st);
+        store.save("state.json", &st).unwrap();
         let f = Fake::default();
         assert_eq!(restore_from_disk(&f, &dir, &dir.join("hosts")), 0);
         assert!(f.calls.lock().unwrap().contains(&"pfctl -X 5".to_string()));

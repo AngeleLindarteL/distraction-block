@@ -7,8 +7,8 @@ use std::path::Path;
 pub const BEGIN: &str = "# >>> distraction-block >>>";
 pub const END: &str = "# <<< distraction-block <<<";
 /// Common host prefixes covered by the hosts layer (DNS covers every subdomain).
-pub const PREFIXES: [&str; 8] = [
-    "", "www.", "m.", "mobile.", "old.", "new.", "mbasic.", "music.",
+pub const PREFIXES: [&str; 10] = [
+    "", "www.", "m.", "mobile.", "old.", "new.", "mbasic.", "music.", "np.", "touch.",
 ];
 
 /// Returns `current` with the managed section replaced (or removed when empty).
@@ -70,6 +70,8 @@ mod tests {
         assert!(with.contains("0.0.0.0 www.instagram.com\n"));
         assert!(with.contains("0.0.0.0 mbasic.instagram.com\n"));
         assert!(with.contains(":: music.instagram.com\n"));
+        assert!(with.contains("0.0.0.0 touch.instagram.com\n"));
+        assert!(with.contains("0.0.0.0 np.instagram.com\n"));
         assert!(with.contains(":: instagram.com\n"));
         assert_eq!(render(&with, &d), with);
         assert_eq!(render(&with, &BTreeSet::new()), base);

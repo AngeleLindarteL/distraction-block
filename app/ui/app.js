@@ -190,7 +190,7 @@ function card(n) {
   } else if (v.kind === "waiting") {
     body = `<div class="cb">${ring(v, "var(--orange)", "hourglass")}<div><div class="cd" data-until="${v.until}"></div><small>para desbloquear</small></div><button class="pill small" style="margin-left:auto" data-act="unlock-cancel">Cancelar</button></div>`;
   } else {
-    body = `<div class="cb">${ring({ from: nowSec(), until: v.until }, "var(--green)", "timer")}<div><div class="cd" data-until="${v.until}"></div><small>de uso restante</small></div></div>`;
+    body = `<div class="cb">${ring(v, "var(--green)", "timer")}<div><div class="cd" data-until="${v.until}"></div><small>de uso restante</small></div></div>`;
   }
   return `<article class="card glass"><div class="ch">${appIcon(n)}<a href="#/red/${encodeURIComponent(n.id)}">${esc(n.name)}<small>${esc(v.sub)}</small></a>${cap}</div>${body}</article>`;
 }
@@ -198,7 +198,7 @@ function card(n) {
 function viewHoy() {
   const { cards, quiet } = splitQuiet(app.status);
   const quietRow = quiet.length
-    ? `<div class="glass quiet">${ic("lock", "sm")}<span>Siempre bloqueadas</span><span class="quiet-icons">${quiet.map((n) => `<a href="#/red/${encodeURIComponent(n.id)}" title="${esc(n.name)}">${appIcon(n)}</a>`).join("")}</span></div>`
+    ? `<div class="glass quiet">${ic(app.status.protection.on ? "lock" : "moon", "sm")}<span>${app.status.protection.on ? "Siempre bloqueadas" : "Sin uso hoy"}</span><span class="quiet-icons">${quiet.map((n) => `<a href="#/red/${encodeURIComponent(n.id)}" title="${esc(n.name)}">${appIcon(n)}</a>`).join("")}</span></div>`
     : "";
   const body = cards.length || quiet.length
     ? `${cards.length ? `<div class="cards">${cards.map(card).join("")}</div>` : ""}${quietRow}`

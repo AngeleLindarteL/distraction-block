@@ -26,18 +26,7 @@ jobs:
       - name: Tests de la interfaz
         run: node --test app/ui/logic.test.mjs
 
+
   package:
     # Catches a broken bundle / .pkg before a release tag.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: tauri-cli
-        run: cargo install tauri-cli --locked --version "^2"
-      - name: Construir instalador
-        run: ./scripts/package.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pkg
-          path: target/pkg/*.pkg
+    uses: ./.github/workflows/package.yml

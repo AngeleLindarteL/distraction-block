@@ -55,15 +55,18 @@ fn set_dns(sys: &dyn System, service: &str, servers: &[String]) -> bool {
 /// Points every enabled service at 127.0.0.1. Originals are recorded in
 /// `backup` and handed to `persist` BEFORE the system is changed. Existing
 /// originals are never overwritten (crash recovery). Safe to repeat.
-/// Returns false if setting any service failed.
+/// Returns whether every change succeeded and whether anything changed.
 pub fn assert_override(
     sys: &dyn System,
     backup: &mut DnsBackup,
     mut persist: impl FnMut(&DnsBackup),
-) -> bool {
-    let mut ok = true;
+) -> Outcome {
+    let mut res = Outcome {
+        ok: true,
+        changed: false,
+    };
     let Some(list) = sys.query("networksetup", &["-listallnetworkservices"]) else {
-        return ok;
+        return res;
     };
     for svc in parse_services(&list.stdout) {
         let Some(out) = sys.query("networksetup", &["-getdnsservers", &svc]) else {
@@ -91,12 +94,82 @@ pub fn assert_override(
         if !pointed_at_us {
             if set_dns(sys, &svc, &[LOOPBACK_DNS.to_string()]) {
                 crate::log!("DNS de «{svc}» → 127.0.0.1");
+                res.changed = true;
             } else {
-                ok = false;
+                res.ok = false;
             }
         }
     }
-    ok
+    res
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub changed: bool,
+}
+
+/// After an uninstall with lost state: a service left at exactly 127.0.0.1
+/// would have no internet, so it goes back to automatic. (Only for
+/// `dblockd --restore`; the running daemon never resets what it didn't set.)
+pub fn reset_orphans(sys: &dyn System) {
+    let Some(list) = sys.query("networksetup", &["-listallnetworkservices"]) else {
+        return;
+    };
+    for svc in parse_services(&list.stdout) {
+        let current = sys
+            .query("networksetup", &["-getdnsservers", &svc])
+            .map(|o| parse_dns_servers(&o.stdout));
+        if current.is_some_and(|c| c == [LOOPBACK_DNS]) {
+            set_dns(sys, &svc, &[]);
+        }
+    }
+}
+
+/// Resolvers from `scutil --dns` (the main section, not the scoped one).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolvers {
+    /// Resolvers without a domain: what normal lookups use.
+    pub default: Vec<IpAddr>,
+    /// Domain-scoped resolvers (e.g. VPN split-DNS), excluding mDNS.
+    pub supplemental: Vec<IpAddr>,
+}
+
+impl Resolvers {
+    /// True when normal lookups would reach something other than us.
+    pub fn bypassed(&self) -> bool {
+        self.default.iter().any(|ip| !ip.is_loopback())
+    }
+}
+
+fn scutil_field<'a>(block: &'a str, name: &'static str) -> impl Iterator<Item = String> + 'a {
+    block.lines().filter_map(move |l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().starts_with(name).then(|| v.trim().to_string())
+    })
+}
+
+pub fn parse_scutil_dns(out: &str) -> Resolvers {
+    let mut r = Resolvers::default();
+    for block in out
+        .split("DNS configuration (for scoped queries)")
+        .next()
+        .unwrap_or("")
+        .split("resolver #")
+        .skip(1)
+    {
+        let field = |name: &'static str| scutil_field(block, name);
+        if field("options").any(|v| v.contains("mdns")) {
+            continue;
+        }
+        let ips = field("nameserver").filter_map(|v| v.parse::<IpAddr>().ok());
+        if field("domain").next().is_some() {
+            r.supplemental.extend(ips);
+        } else {
+            r.default.extend(ips);
+        }
+    }
+    r
 }
 
 /// Restores the recorded originals and clears the backup.
@@ -196,7 +269,13 @@ mod tests {
         let f = fake(&[("Wi-Fi", &[]), ("Ethernet", &["8.8.8.8", "127.0.0.1"])]);
         let mut b = DnsBackup::default();
         let mut persisted = 0;
-        assert!(assert_override(&f, &mut b, |_| persisted += 1));
+        assert_eq!(
+            assert_override(&f, &mut b, |_| persisted += 1),
+            Outcome {
+                ok: true,
+                changed: true
+            }
+        );
         assert!(persisted > 0);
         assert!(b.overridden);
         assert_eq!(f.dns.lock().unwrap()["Wi-Fi"], vec!["127.0.0.1"]);
@@ -213,7 +292,7 @@ mod tests {
         let mut b = DnsBackup::default();
         assert_override(&f, &mut b, |_| {});
         let n = f.calls.lock().unwrap().len();
-        assert_override(&f, &mut b, |_| {});
+        assert!(!assert_override(&f, &mut b, |_| {}).changed);
         assert_eq!(f.calls.lock().unwrap().len(), n);
         // User changes it back: re-asserted, original kept.
         f.dns
@@ -279,11 +358,38 @@ mod tests {
         assert_eq!(discover_upstreams(&Fake::default(), &b).len(), 2);
     }
 
+    const SCUTIL: &str = "DNS configuration\n\nresolver #1\n  search domain[0] : lan\n  nameserver[0] : 127.0.0.1\n  flags    : Request A records\n\nresolver #2\n  domain   : corp.example\n  nameserver[0] : 10.8.0.1\n  nameserver[1] : 10.8.0.2\n\nresolver #3\n  domain   : local\n  options  : mdns\n  timeout  : 5\n\nDNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.1.1\n  if_index : 6 (en0)\n";
+
+    #[test]
+    fn scutil_parsing() {
+        let r = parse_scutil_dns(SCUTIL);
+        assert_eq!(r.default, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(r.supplemental.len(), 2);
+        assert!(!r.bypassed());
+        let bypass = SCUTIL.replacen("127.0.0.1", "8.8.8.8", 1);
+        assert!(parse_scutil_dns(&bypass).bypassed());
+        assert_eq!(parse_scutil_dns(""), Resolvers::default());
+    }
+
+    #[test]
+    fn reset_orphans_only_touches_loopback_services() {
+        let f = fake(&[
+            ("Wi-Fi", &["127.0.0.1"]),
+            ("Ethernet", &["8.8.8.8"]),
+            ("USB", &["127.0.0.1", "1.1.1.1"]),
+        ]);
+        reset_orphans(&f);
+        assert!(f.dns.lock().unwrap()["Wi-Fi"].is_empty());
+        assert_eq!(f.dns.lock().unwrap()["Ethernet"], vec!["8.8.8.8"]);
+        assert_eq!(f.dns.lock().unwrap()["USB"].len(), 2);
+        reset_orphans(&Fake::default());
+    }
+
     #[test]
     fn failed_set_is_reported() {
         let mut f = fake(&[("Wi-Fi", &["1.1.1.1"])]);
         f.fail_cmds = vec!["networksetup".into()];
-        assert!(!assert_override(&f, &mut DnsBackup::default(), |_| {}));
+        assert!(!assert_override(&f, &mut DnsBackup::default(), |_| {}).ok);
     }
 
     #[test]

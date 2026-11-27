@@ -3,6 +3,7 @@
 
 use chrono::NaiveDate;
 use dblock::clock::TrustedClock;
+use dblock::daemon::restore_from_disk;
 use dblock::enforce::dnsconfig::{assert_override, restore, DnsBackup};
 use dblock::enforce::fake::Fake;
 use dblock::enforce::hosts;
@@ -66,36 +67,54 @@ fn dst_fall_back_day_of_25h_does_not_double_rollover() {
 }
 
 #[test]
-fn wall_clock_jump_cannot_complete_total_deactivation_or_reset_ladder() {
-    // The daemon's time = trusted anchor + monotonic seconds; the wall clock
-    // jumping 3 days ahead changes nothing.
+fn date_jump_plus_reboot_without_sntp_cannot_end_total() {
+    // Total requested at t0; the user moves the date 3 days ahead, turns
+    // Wi-Fi off and reboots. Without SNTP the clock restarts from the last
+    // persisted trusted time, not from the jumped wall clock.
     let t0 = 1_800_000_000;
-    let clock = TrustedClock::start(Some(t0), t0, None, 1_000);
     let mut e = total_engine(|_| {});
     let c = |ts| at(ts, date(1, 15), t0 - 3600);
-    e.tick(&c(clock.at(1_000)));
-    e.request_unlock("instagram", &c(clock.at(1_000))).unwrap();
-    e.tick(&c(clock.at(1_300)));
-    e.request_deactivation(&c(clock.at(1_300))).unwrap();
-    let _wall_now = t0 + 3 * 86_400; // user changed the date: ignored
-    e.tick(&c(clock.at(1_000 + 3600)));
-    assert!(e.state.protection.on);
-    assert_eq!(e.state.unlocks_today, 1);
-    // Restart with the forward-jumped wall clock: SNTP (or the persisted
-    // trusted time if SNTP is unreachable but higher) bounds it.
-    let restarted = TrustedClock::start(Some(t0 + 3600), t0 + 3 * 86_400, Some(t0 + 3600), 0);
-    assert!(restarted.at(0) < t0 + DEACTIVATION_SECS);
+    e.tick(&c(t0));
+    e.request_unlock("instagram", &c(t0)).unwrap();
+    e.tick(&c(t0 + 300));
+    e.request_deactivation(&c(t0 + 300)).unwrap();
+    let persisted = t0 + 360; // saved at least every minute
+    let jumped_wall = t0 + 3 * 86_400;
+    let rebooted = TrustedClock::start(None, jumped_wall, Some(persisted), 0);
+    assert_eq!(rebooted.at(0), persisted);
+    let after_boot = rebooted.at(600); // 10 min of uptime
+    e.tick(&c(after_boot));
+    assert!(e.state.protection.on, "24 h haven't really passed");
+    assert_eq!(e.state.unlocks_today, 1, "ladder not reset");
+    // Once SNTP answers, real time takes over.
+    let mut synced = rebooted;
+    synced.resync(t0 + DEACTIVATION_SECS + 300, 700);
+    e.tick(&c(synced.at(700)));
+    assert!(!e.state.protection.on);
 }
 
 #[test]
-fn wall_clock_jump_back_does_not_extend_waits() {
-    let t0 = 1_800_000_000;
-    let clock = TrustedClock::start(None, t0 - 86_400, Some(t0), 0);
+fn wall_clock_is_used_only_on_a_fresh_install() {
+    let wall = 1_800_000_000;
+    assert_eq!(TrustedClock::start(None, wall, None, 0).at(0), wall);
     assert_eq!(
-        clock.at(0),
-        t0,
-        "persisted trusted time wins over an earlier wall clock"
+        TrustedClock::start(None, wall - 86_400, Some(wall), 0).at(0),
+        wall
     );
+}
+
+#[test]
+fn uninstall_resets_orphaned_loopback_dns_to_automatic() {
+    // State was lost; Wi-Fi still points at 127.0.0.1 after the daemon is gone.
+    let f = Fake::default();
+    f.dns
+        .lock()
+        .unwrap()
+        .insert("Wi-Fi".into(), vec!["127.0.0.1".into()]);
+    let dir = std::env::temp_dir().join(format!("dbreg-orphan-{}", std::process::id()));
+    assert_eq!(restore_from_disk(&f, &dir, &dir.join("hosts")), 0);
+    assert!(f.dns.lock().unwrap()["Wi-Fi"].is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
