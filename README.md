@@ -1,6 +1,6 @@
 # Distraction Block
 
-> **English summary.** Distraction Block is a free, open-source macOS app (Apple Silicon, macOS 13+) that blocks social networks system-wide — in every browser and every app — using a local DNS sinkhole, a pf firewall anchor and a managed `/etc/hosts` section, run by a small root daemon (`dblockd`). You choose a daily free allowance per network and a protection mode: **Suave** (an instant on/off switch) or **Total** (turning off takes 24 h; early per-network unlocks cost an escalating wait 5 → 15 → 30 → 60 min…). While protection is on, the rules are read-only. The UI is in Spanish. Install with the unsigned `.pkg` from Releases (right-click → Open). MIT licensed.
+> **English summary.** Distraction Block is a free, open-source macOS app (Apple Silicon, macOS 13+) that blocks social networks system-wide — in every browser and every app — using a local DNS sinkhole, a pf firewall anchor and a managed `/etc/hosts` section, run by a small root daemon (`dblockd`). You choose a daily free allowance per network and a protection mode: **Suave** (an instant on/off switch) or **Total** (turning off takes 24 h; early per-network unlocks cost an escalating wait 5 → 15 → 30 → 60 min…). While protection is on, the rules are read-only. The UI is in Spanish. Install with the unsigned `.dmg` (or `.pkg`) from Releases; on macOS 15+ allow it in System Settings → Privacy & Security → Open Anyway. MIT licensed.
 
 Distraction Block bloquea las redes sociales en todo el Mac —en cualquier navegador y en cualquier app— y te deja elegir cuánto tiempo libre quieres al día para cada una.
 
@@ -20,8 +20,8 @@ Distraction Block bloquea las redes sociales en todo el Mac —en cualquier nave
 
 ### Con el instalador (recomendado)
 
-1. Descarga `DistractionBlock-x.y.z.pkg` desde *Releases*.
-2. El instalador **no está firmado**. Para abrirlo: clic derecho sobre el `.pkg` → **Abrir** → **Abrir**. Si macOS lo bloquea igualmente, ve a **Ajustes del Sistema → Privacidad y seguridad** y pulsa **Abrir igualmente** junto al aviso de Distraction Block.
+1. Descarga `DistractionBlock-x.y.z.dmg` desde *Releases* y ábrelo (también está el `.pkg` suelto, que es el mismo instalador).
+2. Haz doble clic en **Instalar Distraction Block**. El instalador **no está firmado**, así que macOS lo bloqueará la primera vez: ve a **Ajustes del Sistema → Privacidad y seguridad**, pulsa **Abrir igualmente** junto al aviso de Distraction Block y confirma. (En macOS 13–14 también vale clic derecho → **Abrir** → **Abrir**.)
 3. Sigue los pasos. Se instala la app en `/Applications` y el servicio `dblockd` como LaunchDaemon, que arranca enseguida.
 
 La primera vez que abras la app puede que tengas que repetir el clic derecho → Abrir.
@@ -33,7 +33,7 @@ Requisitos: macOS en Apple Silicon, Rust estable (`rustup`), Xcode Command Line 
 ```sh
 sudo ./scripts/install.sh            # compila dblockd y lo instala como servicio
 (cd app && cargo tauri build)        # genera target/release/bundle/macos/Distraction Block.app
-./scripts/package.sh                 # genera el instalador target/pkg/DistractionBlock-x.y.z.pkg
+./scripts/package.sh                 # genera target/pkg/DistractionBlock-x.y.z.pkg y .dmg
 ```
 
 La app ofrece **Instalar servicio** si no lo encuentra y **Ajustes → Servicio → Desinstalar** (solo con la protección desactivada); ambos piden tu contraseña de administrador.
@@ -81,7 +81,7 @@ crates/dblock/        biblioteca única + binario dblockd
 app/                  app Tauri (capa fina) y su interfaz en app/ui (HTML/CSS/JS sin bundler):
                       logic.mjs = lógica pura probada; app.js + styles.css = capa visual «Glass»; icons.svg = sprite local
 app/resources/        service.sh (instalación única), plist del LaunchDaemon
-packaging/            instalador .pkg: textos, fondo, scripts pre/postinstall
+packaging/            instalador .pkg (textos, fondo, scripts pre/postinstall) y DMG (dmg/)
 scripts/              install.sh, uninstall.sh, package.sh
 ```
 

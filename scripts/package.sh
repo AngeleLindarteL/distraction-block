@@ -29,4 +29,18 @@ pkgbuild --root "$WORK/root" --component-plist "$WORK/component.plist" \
 sed "s/__VERSION__/$VERSION/" "$ROOT/packaging/distribution.xml" > "$WORK/distribution.xml"
 productbuild --distribution "$WORK/distribution.xml" --resources "$ROOT/packaging/resources" \
   --package-path "$WORK" "$OUT"
+rm "$WORK/component.pkg"
 echo "Instalador: $OUT"
+
+# DMG bonito que envuelve el .pkg (dmgbuild fija ventana y fondo sin abrir Finder).
+# El .pkg lleva el icono de la app (icono personalizado de Finder, que ditto conserva).
+osascript -l JavaScript -e 'function run(a) { ObjC.import("AppKit");
+  const img = $.NSImage.alloc.initWithContentsOfFile(a[0]);
+  if (!$.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, a[1], 0)) throw "setIcon" }' \
+  "$ROOT/app/icons/icon.icns" "$OUT"
+VENV="$ROOT/target/dmg-venv"
+[ -x "$VENV/bin/dmgbuild" ] || { python3 -m venv "$VENV" && "$VENV/bin/pip" install -q dmgbuild==1.6.7; }
+DMG="$WORK/DistractionBlock-$VERSION.dmg"
+"$VENV/bin/dmgbuild" -s "$ROOT/packaging/dmg/settings.py" -D pkg="$OUT" \
+  -D dir="$ROOT/packaging/dmg" -D icon="$ROOT/app/icons/icon.icns" "Distraction Block" "$DMG"
+echo "Imagen de disco: $DMG"

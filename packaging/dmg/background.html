@@ -1,0 +1,37 @@
+<!doctype html>
+<!-- Fuente del fondo del DMG (estilo Glass). Regenerar background.png y background@2x.png:
+  CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  for s in 1 2; do "$CHROME" --headless --hide-scrollbars --window-size=640,420 \
+    --force-device-scale-factor=$s --screenshot=packaging/dmg/background$([ $s = 2 ] && echo @2x).png \
+    "file://$PWD/packaging/dmg/background.html"; done
+  El icono del instalador va centrado en (320, 196) sobre la tarjeta. La tarjeta es de tono
+  medio a propósito: Finder pinta la etiqueta en negro (modo claro) o blanco (modo oscuro) y
+  ambos deben leerse sobre ella (contraste ≥ 4,4:1). -->
+<html><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:640px;height:420px;overflow:hidden}
+body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Helvetica Neue',sans-serif;color:#1d1d1f;
+  background:#eef0f8;position:relative;-webkit-font-smoothing:antialiased}
+.wp{position:absolute;inset:0;background:
+  radial-gradient(40% 55% at 12% 18%,#ffd1dc,transparent 70%),radial-gradient(45% 60% at 88% 12%,#c9dcff,transparent 70%),
+  radial-gradient(50% 55% at 80% 95%,#ffe7c2,transparent 70%),radial-gradient(45% 50% at 8% 90%,#bff0e6,transparent 70%);filter:saturate(1.2)}
+h1{position:absolute;top:38px;width:100%;text-align:center;font-weight:700;font-size:28px;letter-spacing:-.02em}
+p.sub{position:absolute;top:78px;width:100%;text-align:center;font-size:14px;color:rgba(40,40,50,.72)}
+.card{position:absolute;left:228px;top:116px;width:184px;height:204px;border-radius:32px;
+  background:linear-gradient(180deg,#7a80a6 0%,#6c7196 55%,#686d91 100%);
+  box-shadow:0 24px 48px -20px rgba(40,50,90,.55),inset 0 0 0 1px rgba(255,255,255,.35),inset 0 1px 0 rgba(255,255,255,.55)}
+.hint{position:absolute;left:50%;bottom:30px;transform:translateX(-50%);white-space:nowrap;display:flex;align-items:center;gap:8px;
+  padding:9px 16px;border-radius:999px;font-size:12px;color:rgba(40,40,50,.8);background:rgba(255,255,255,.55);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.75),0 6px 18px -10px rgba(40,50,90,.35)}
+.hint b{font-weight:600;color:#1d1d1f}
+.hint svg{width:14px;height:14px;flex:none;stroke:#007aff}
+</style></head><body>
+<div class="wp"></div>
+<h1>Distraction Block</h1>
+<p class="sub">Haz doble clic en el instalador para empezar</p>
+<div class="card"></div>
+<div class="hint">
+  <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+  <span>¿macOS no lo abre? <b>Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente</b></span>
+</div>
+</body></html>

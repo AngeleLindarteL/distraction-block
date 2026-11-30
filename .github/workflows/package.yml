@@ -1,6 +1,6 @@
 name: Package
 
-# Reusable: builds the unsigned .pkg and uploads it as the `pkg` artifact.
+# Reusable: builds the unsigned .pkg and .dmg and uploads them as the `pkg` artifact.
 on:
   workflow_call:
 
@@ -28,4 +28,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: pkg
-          path: target/pkg/*.pkg
+          path: |
+            target/pkg/DistractionBlock-*.pkg
+            target/pkg/DistractionBlock-*.dmg
+          if-no-files-found: error

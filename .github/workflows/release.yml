@@ -27,6 +27,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" *.pkg \
+          gh release create "$GITHUB_REF_NAME" *.dmg *.pkg \
             --title "Distraction Block $GITHUB_REF_NAME" --generate-notes \
-          || gh release upload "$GITHUB_REF_NAME" *.pkg --clobber
+          || gh release upload "$GITHUB_REF_NAME" *.dmg *.pkg --clobber
