@@ -1,7 +1,8 @@
 //! End-to-end: spawns the real `dblockd --dev` binary against a fake local
 //! upstream DNS server, then drives it over real UDP/TCP DNS and Unix-socket IPC.
 
-use dblock::ipc::{request, EngineView, Mode, NetState, Request, Response};
+use dblock::ipc::{request, BlockedAttempt, EngineView, Mode, NetState, Request, Response};
+use dblock::notice::{client_hello, sni_ext};
 use dblock::settings::Settings;
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
@@ -83,6 +84,8 @@ struct Daemon {
     dir: PathBuf,
     socket: PathBuf,
     dns: SocketAddr,
+    /// Notice listener port (on 127.0.0.1 and [::1]).
+    notice: u16,
 }
 
 impl Drop for Daemon {
@@ -113,6 +116,7 @@ fn spawn_daemon(tag: &str, settings: &Settings) -> Daemon {
         .unwrap();
         let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
         let dns: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let notice = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_dblockd"))
             .args(["--dev", "--minute-secs", "1"])
             .arg("--dns")
@@ -123,6 +127,8 @@ fn spawn_daemon(tag: &str, settings: &Settings) -> Daemon {
             .arg(&dir)
             .arg("--upstream")
             .arg(upstream.to_string())
+            .args(["--notice", &format!("127.0.0.1:{notice}")])
+            .args(["--notice", &format!("[::1]:{notice}")])
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -132,6 +138,7 @@ fn spawn_daemon(tag: &str, settings: &Settings) -> Daemon {
             dir: dir.clone(),
             socket: socket.clone(),
             dns,
+            notice,
         };
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
@@ -457,4 +464,70 @@ fn sigterm_exits_cleanly_and_persists_state() {
     let state = std::fs::read_to_string(d.dir.join("state.json")).unwrap();
     assert!(state.contains("\"overridden\": false"));
     assert!(d.dir.join("usage.json").exists());
+}
+
+/// Connects to a notice listener, sends `bytes` and waits until the daemon
+/// closes the connection (it only closes after recording the attempt).
+fn knock(addr: SocketAddr, bytes: &[u8]) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(bytes).unwrap();
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest)
+        .expect("el daemon cierra la conexión");
+    assert!(rest.is_empty(), "the daemon never answers");
+}
+
+fn attempt(sock: &Path) -> Option<BlockedAttempt> {
+    match request(sock, &Request::GetStatus).unwrap() {
+        Response::Status(s) => s.blocked_attempt,
+        other => panic!("respuesta inesperada {other:?}"),
+    }
+}
+
+#[test]
+fn blocked_site_notice_over_real_tcp() {
+    let mut settings = Settings::default();
+    settings.networks.get_mut("reddit").unwrap().daily_limit_min = 30;
+    let d = spawn_daemon("notice", &settings);
+    let v4: SocketAddr = format!("127.0.0.1:{}", d.notice).parse().unwrap();
+    let v6: SocketAddr = format!("[::1]:{}", d.notice).parse().unwrap();
+    let tls = |host: &str| client_hello(&[(0, sni_ext(&[(0, host.as_bytes())]))]);
+    let http = |host: &str| format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes();
+
+    // Protection off: nothing is blocked, so nothing is recorded.
+    knock(v4, &tls("www.instagram.com"));
+    assert_eq!(attempt(&d.socket), None);
+
+    let on = Request::SetProtection {
+        on: true,
+        mode: Mode::Suave,
+    };
+    assert!(matches!(
+        request(&d.socket, &on).unwrap(),
+        Response::Status(_)
+    ));
+    // API/SDK hosts, networks with free minutes and other sites never count.
+    knock(v4, &tls("i.instagram.com"));
+    knock(v6, &http("graph.facebook.com"));
+    knock(v4, &tls("www.reddit.com"));
+    knock(v4, &http("example.com"));
+    knock(v4, b"garbage that is neither TLS nor HTTP\r\n");
+    assert_eq!(attempt(&d.socket), None);
+
+    // A blocked front door over TLS is recorded with the trusted time.
+    knock(v4, &tls("www.instagram.com"));
+    let a = attempt(&d.socket).expect("intento registrado");
+    assert_eq!(
+        (a.id, a.network_id.as_str(), a.host.as_str()),
+        (1, "instagram", "www.instagram.com")
+    );
+    assert!((status(&d.socket).now - a.at).abs() <= 2);
+    // Retries (also over IPv6) fall in the cooldown.
+    knock(v6, &tls("instagram.com"));
+    assert_eq!(attempt(&d.socket).unwrap().id, 1);
+    // Another network over plain HTTP on [::1].
+    knock(v6, &http("m.facebook.com:80"));
+    let a = attempt(&d.socket).unwrap();
+    assert_eq!((a.id, a.network_id.as_str()), (2, "facebook"));
 }

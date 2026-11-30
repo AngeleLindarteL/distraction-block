@@ -1,0 +1,72 @@
+/* Blocked-site notice window (transparent, frameless). Tokens come from
+   styles.css; this file only lays out and animates the card. */
+html.notice-page,html.notice-page body{background:transparent}
+html.notice-page body::before{display:none}
+#notice{position:fixed;inset:0;display:grid;place-items:center;padding:18px}
+#notice:empty{display:none}
+
+.nt-card{position:relative;width:100%;max-width:364px;padding:26px 24px 22px;border-radius:30px;text-align:center;overflow:hidden;isolation:isolate;
+  /* opaque base: a transparent window can't blur what's behind it, and the text must read over any page */
+  background:linear-gradient(180deg,color-mix(in srgb,var(--glass-hi) 70%,var(--wp-base)),color-mix(in srgb,var(--glass-2) 55%,var(--wp-base))),var(--wp-base);
+  box-shadow:inset 0 0 0 1px var(--stroke),inset 0 1px 0 rgba(255,255,255,.5),0 24px 60px -18px rgba(20,24,50,.45),0 0 0 .5px var(--stroke-out)}
+.nt-card::after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(90% 60% at 50% 0%,color-mix(in srgb,var(--c) 16%,transparent),transparent 70%)}
+
+/* soft brand glow behind the art */
+.nt-glow{position:absolute;z-index:-1;left:50%;top:22px;width:200px;height:150px;margin-left:-100px;border-radius:50%;
+  background:radial-gradient(closest-side,color-mix(in srgb,var(--c) 55%,transparent),color-mix(in srgb,var(--ink) 18%,transparent) 60%,transparent);
+  filter:blur(18px);opacity:.75}
+
+/* brand tile inside the app-logo ring (a ring with a gap); the lock lands in the gap */
+.nt-art{position:relative;width:132px;height:132px;margin:0 auto 14px}
+.nt-ring{position:absolute;inset:0;width:132px;height:132px;transform:rotate(72deg);overflow:visible}
+.nt-ring circle{fill:none;stroke-width:6;stroke-linecap:round}
+.nt-track{stroke:color-mix(in srgb,var(--ink) 14%,transparent)}
+.nt-arc{stroke:var(--ink);stroke-dasharray:299 400;stroke-dashoffset:0;filter:drop-shadow(0 2px 6px color-mix(in srgb,var(--ink) 45%,transparent))}
+.nt-tile{position:absolute;left:28px;top:28px;width:76px;height:76px;border-radius:23px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(160deg,color-mix(in srgb,var(--c) 78%,#fff),var(--c));
+  box-shadow:0 12px 26px -10px var(--c),inset 0 1px 0 rgba(255,255,255,.4),inset 0 0 0 .5px rgba(255,255,255,.18)}
+.nt-tile .i{width:38px;height:38px}
+.nt-badge{position:absolute;left:89px;top:89px;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(160deg,color-mix(in srgb,var(--red) 75%,#fff),var(--red));
+  box-shadow:0 6px 14px -4px var(--red),0 0 0 3px color-mix(in srgb,var(--glass-hi) 85%,var(--wp-base))}
+.nt-badge .i{width:16px;height:16px}
+
+#notice h1{font:700 21px/1.2 var(--font);letter-spacing:-.022em}
+.nt-reason{color:var(--text-2);font-size:13.5px;margin-top:6px}
+.nt-host{display:inline-block;margin-top:10px;padding:3px 10px;border-radius:999px;background:var(--fill);color:var(--text-3);font:500 11.5px/1.5 ui-monospace,'SF Mono',Menlo,monospace}
+.nt-acts{display:grid;gap:8px;margin-top:18px}
+.nt-acts .btn{height:38px;font-size:13.5px}
+.nt-acts .btn:not(.primary){background:var(--fill);color:var(--text)}
+.nt-acts .btn .i{width:14px;height:14px;color:var(--orange)}
+.btn.primary{color:#fff}
+.btn:hover{filter:brightness(1.06)}
+
+/* auto-dismiss countdown */
+.nt-bar{position:absolute;left:24px;right:24px;bottom:9px;height:3px;border-radius:2px;background:var(--fill);overflow:hidden}
+.nt-bar i{display:block;height:100%;border-radius:inherit;transform-origin:left;background:linear-gradient(90deg,var(--ink),color-mix(in srgb,var(--ink) 55%,#fff))}
+
+/* ---------- motion ---------- */
+.in .nt-card{animation:nt-in .7s var(--spring) both}
+.in .nt-glow{animation:nt-fade .6s .12s ease-out both,nt-pulse 2.6s 0.8s ease-in-out infinite}
+.in .nt-tile{animation:nt-tile .65s .18s var(--spring) both}
+.in .nt-arc{animation:nt-draw .9s .34s cubic-bezier(.65,0,.35,1) both}
+.in .nt-track{animation:nt-fade .4s .3s ease-out both}
+.in .nt-badge{animation:nt-drop .6s 1.05s var(--spring) both,nt-shake .45s 1.6s ease-in-out}
+.in h1,.in .nt-reason,.in .nt-host,.in .nt-acts{animation:nt-up .55s var(--spring) both}
+.in h1{animation-delay:.42s}.in .nt-reason{animation-delay:.5s}.in .nt-host{animation-delay:.58s}.in .nt-acts{animation-delay:.66s}
+.in .nt-bar{animation:nt-fade .4s .8s both}
+.in .nt-bar i{animation:nt-count 8s .8s linear both}
+.nt-card:hover .nt-bar i{animation-play-state:paused}
+.out .nt-card{animation:nt-out .32s cubic-bezier(.4,0,1,1) both}
+
+@keyframes nt-in{from{opacity:0;transform:translateY(16px) scale(.84);filter:blur(14px)}60%{filter:blur(0)}}
+@keyframes nt-out{to{opacity:0;transform:translateY(6px) scale(.94);filter:blur(8px)}}
+@keyframes nt-fade{from{opacity:0}}
+@keyframes nt-pulse{50%{opacity:.4;transform:scale(1.12)}}
+@keyframes nt-tile{from{opacity:0;transform:scale(.45) rotate(-10deg)}}
+@keyframes nt-draw{from{stroke-dashoffset:299;opacity:0}8%{opacity:1}}
+@keyframes nt-drop{from{opacity:0;transform:translateY(-46px) scale(.3)}70%{opacity:1}}
+@keyframes nt-shake{20%{transform:rotate(-14deg)}45%{transform:rotate(11deg)}70%{transform:rotate(-6deg)}85%{transform:rotate(3deg)}}
+@keyframes nt-up{from{opacity:0;transform:translateY(8px)}}
+@keyframes nt-count{from{transform:scaleX(1)}to{transform:scaleX(0)}}

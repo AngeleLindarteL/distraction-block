@@ -199,3 +199,28 @@ export function parseRoute(hash) {
   const valid = ["hoy", "historial", "ajustes", "red"];
   return { name: valid.includes(name) ? name : "hoy", param: param ? decodeURIComponent(param) : null };
 }
+
+/**
+ * Blocked-site notice for `status.blocked_attempt`, or null when there is
+ * nothing to show: {net, title, reason, host, unlock: null|label}.
+ */
+export function noticeView(status) {
+  const a = status.blocked_attempt;
+  const n = a && status.networks.find((x) => x.id === a.network_id);
+  if (!n) return null;
+  const v = cardView(n, status);
+  const reason = {
+    blocked: `Protección ${protectionView(status).mode} · ${v.sub}`,
+    waiting: `Tu desbloqueo llega en ${fmtLong(v.until - status.now)}`,
+    unlocked: "Desbloqueo temporal activo",
+    free: `Te quedan ${fmtMin(v.free)} hoy`,
+    off: "Protección desactivada",
+  }[v.kind];
+  return {
+    net: n,
+    title: `${n.id === "custom" ? a.host : n.name} está bloqueado`,
+    reason,
+    host: a.host,
+    unlock: v.unlockable ? `Pedir desbloqueo · espera de ${fmtMin(status.next_ladder_step_min)}` : null,
+  };
+}

@@ -19,6 +19,7 @@ pub mod dns;
 pub mod enforce;
 pub mod ipc;
 pub mod ips;
+pub mod notice;
 pub mod rules;
 pub mod settings;
 pub mod storage;

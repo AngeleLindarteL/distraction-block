@@ -539,6 +539,8 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
 fetch("icons.svg").then((r) => r.text()).then((svg) => {
   document.body.insertAdjacentHTML("afterbegin", svg);
 }).catch(() => { /* icons are decorative */ });
+// The blocked-site notice asks to open a network (to request an unlock).
+if (TAURI && TAURI.event) TAURI.event.listen("open-network", (e) => { location.hash = `#/red/${encodeURIComponent(e.payload)}`; });
 render();
 poll();
 setInterval(() => { if (document.visibilityState === "visible") poll(); else tick(); }, 1000);

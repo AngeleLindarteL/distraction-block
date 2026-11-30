@@ -248,6 +248,26 @@ pub fn domain_matches(name: &str, domain: &str) -> bool {
     }
 }
 
+/// Common web host prefixes ("" = the apex): the "front doors" people type or
+/// click. The hosts layer lists them (DNS covers every subdomain anyway) and
+/// only these trigger the blocked-site notice (not API/CDN hosts).
+pub const WEB_PREFIXES: [&str; 10] = [
+    "", "www.", "m.", "mobile.", "old.", "new.", "mbasic.", "music.", "np.", "touch.",
+];
+
+/// True when `host` (any case, optional trailing dot) is `domain` or `domain`
+/// behind one of the [`WEB_PREFIXES`].
+pub fn is_front_door(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.').as_bytes();
+    let domain = domain.as_bytes();
+    WEB_PREFIXES.iter().any(|p| {
+        let p = p.as_bytes();
+        host.len() == p.len() + domain.len()
+            && host[..p.len()].eq_ignore_ascii_case(p)
+            && host[p.len()..].eq_ignore_ascii_case(domain)
+    })
+}
+
 /// Result of matching a query name against the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainMatch {
@@ -386,6 +406,23 @@ mod tests {
         assert!(idx.lookup("googleapis.com").is_none());
         assert!(idx.lookup("example.com").is_none());
         assert!(!idx.lookup("www.youtube.com").unwrap().dedicated_ips);
+    }
+
+    #[test]
+    fn front_doors() {
+        assert!(is_front_door("instagram.com", "instagram.com"));
+        assert!(is_front_door("WWW.Instagram.com.", "instagram.com"));
+        assert!(is_front_door("m.facebook.com", "facebook.com"));
+        assert!(is_front_door("touch.facebook.com", "facebook.com"));
+        assert!(!is_front_door("i.instagram.com", "instagram.com"));
+        assert!(!is_front_door("graph.facebook.com", "facebook.com"));
+        assert!(!is_front_door("www.m.facebook.com", "facebook.com"));
+        assert!(!is_front_door("wwwxinstagram.com", "instagram.com"));
+        assert!(!is_front_door("notinstagram.com", "instagram.com"));
+        assert!(!is_front_door("instagram.com.evil.org", "instagram.com"));
+        assert!(!is_front_door("ñinstagram.com", "instagram.com"));
+        assert!(!is_front_door("", "instagram.com"));
+        assert_eq!(WEB_PREFIXES[0], "");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! escalating unlocks and day rollover. No I/O; time is always injected through [`Clock`].
 
 use crate::catalog::{
-    builtin_networks, custom_network, ink_color, tile_color, DomainIndex, Network,
+    builtin_networks, custom_network, ink_color, is_front_door, tile_color, DomainIndex, Network,
     CUSTOM_NETWORK_ID,
 };
 use crate::ipc::{
@@ -252,6 +252,18 @@ impl Engine {
             },
             dirty,
         )
+    }
+
+    /// The network a connection to `host` was trying to open, when `host` is
+    /// a front door (apex or web prefix) of a single network's catalog domain
+    /// and that network is blocked now. API/CDN hosts and shared domains give
+    /// None, so background traffic never triggers a notice.
+    pub fn blocked_front_door(&self, host: &str, clock: &Clock) -> Option<String> {
+        let m = self.index.lookup(host)?;
+        let mut owners = m.owners.into_iter();
+        let id = owners.next()?;
+        let single = owners.next().is_none();
+        (single && is_front_door(host, &m.domain) && self.is_blocked(&id, clock)).then_some(id)
     }
 
     /// Advances time-based transitions. Returns true when anything changed.
@@ -578,6 +590,37 @@ mod tests {
             Verdict::Block
         );
         assert_eq!(e.usage(day(1), "reddit").minutes, 2);
+    }
+
+    #[test]
+    fn blocked_front_door_only_for_blocked_web_hosts() {
+        let mut e = engine_with(|s| {
+            s.networks.get_mut("reddit").unwrap().daily_limit_min = 30;
+            s.networks.get_mut("tiktok").unwrap().managed = false;
+            s.custom_domains = vec!["example.org".into()];
+        });
+        let c = clk(10, 1);
+        let fd = |e: &Engine, h: &str| e.blocked_front_door(h, &c);
+        assert_eq!(fd(&e, "www.instagram.com").as_deref(), Some("instagram"));
+        assert_eq!(fd(&e, "INSTAGRAM.com.").as_deref(), Some("instagram"));
+        assert_eq!(fd(&e, "m.facebook.com").as_deref(), Some("facebook"));
+        assert_eq!(fd(&e, "ig.me").as_deref(), Some("instagram"));
+        assert_eq!(fd(&e, "www.example.org").as_deref(), Some("custom"));
+        // API / SDK hosts, shared domains, other sites.
+        assert_eq!(fd(&e, "i.instagram.com"), None);
+        assert_eq!(fd(&e, "graph.facebook.com"), None);
+        assert_eq!(fd(&e, "www.fbcdn.net"), None);
+        assert_eq!(fd(&e, "example.com"), None);
+        // Free minutes left, unmanaged, or protection off: not blocked.
+        assert_eq!(fd(&e, "www.reddit.com"), None);
+        assert_eq!(fd(&e, "www.tiktok.com"), None);
+        // Waiting for an unlock still counts as blocked; unlocked does not.
+        e.request_unlock("instagram", &c).unwrap();
+        assert_eq!(fd(&e, "instagram.com").as_deref(), Some("instagram"));
+        e.tick(&clk(10 + 300, 1));
+        assert_eq!(e.blocked_front_door("instagram.com", &clk(311, 1)), None);
+        e.state.protection = Protection::default();
+        assert_eq!(fd(&e, "facebook.com"), None);
     }
 
     #[test]

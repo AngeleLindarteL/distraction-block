@@ -129,6 +129,20 @@ pub struct Status {
     pub mode: DaemonMode,
     /// Enforcement problems worth telling the user about (Spanish).
     pub problems: Vec<String>,
+    /// Latest attempt to open a blocked network (the app shows a notice).
+    #[serde(default)]
+    pub blocked_attempt: Option<BlockedAttempt>,
+}
+
+/// A connection to a blocked network's front door seen by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedAttempt {
+    /// Increases with every recorded attempt (restarts with the daemon).
+    pub id: u64,
+    pub network_id: String,
+    pub host: String,
+    /// Trusted unix time of the attempt.
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,11 +164,12 @@ pub struct HistoryResponse {
     pub days: Vec<HistoryDay>,
 }
 
-/// Sockets a client should try, in order. `DBLOCK_DEV=1` adds the dev socket.
+/// Sockets a client should try, in order. `DBLOCK_DEV=1` tries the dev socket
+/// first (so development works even with the real service installed).
 pub fn client_sockets() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from(ROOT_SOCKET)];
     if std::env::var("DBLOCK_DEV").is_ok_and(|v| v == "1") {
-        v.push(PathBuf::from(DEV_SOCKET));
+        v.insert(0, PathBuf::from(DEV_SOCKET));
     }
     v
 }
@@ -210,7 +225,7 @@ mod tests {
         std::env::set_var("DBLOCK_DEV", "1");
         assert_eq!(
             client_sockets(),
-            vec![PathBuf::from(ROOT_SOCKET), PathBuf::from(DEV_SOCKET)]
+            vec![PathBuf::from(DEV_SOCKET), PathBuf::from(ROOT_SOCKET)]
         );
         std::env::remove_var("DBLOCK_DEV");
     }
@@ -227,6 +242,42 @@ mod tests {
         let r = request_any(std::slice::from_ref(&not_a_socket), &Request::GetStatus).unwrap_err();
         assert!(r.starts_with("No se pudo conectar"), "{r}");
         let _ = std::fs::remove_file(not_a_socket);
+    }
+
+    #[test]
+    fn blocked_attempt_is_optional_on_the_wire() {
+        let a = BlockedAttempt {
+            id: 3,
+            network_id: "instagram".into(),
+            host: "www.instagram.com".into(),
+            at: 1_700_000_000,
+        };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(
+            json,
+            r#"{"id":3,"network_id":"instagram","host":"www.instagram.com","at":1700000000}"#
+        );
+        assert_eq!(serde_json::from_str::<BlockedAttempt>(&json).unwrap(), a);
+        // A status from an older daemon (no field) still parses.
+        let view =
+            crate::rules::Engine::new(Settings::default(), Default::default(), Default::default())
+                .view(&crate::rules::Clock {
+                    ts: 0,
+                    date: chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                    day_start: 0,
+                });
+        let st = Status {
+            view,
+            mode: DaemonMode::Dev,
+            problems: vec![],
+            blocked_attempt: None,
+        };
+        let mut v = serde_json::to_value(Response::Status(Box::new(st.clone()))).unwrap();
+        v["data"].as_object_mut().unwrap().remove("blocked_attempt");
+        assert_eq!(
+            serde_json::from_value::<Response>(v).unwrap(),
+            Response::Status(Box::new(st))
+        );
     }
 
     #[test]

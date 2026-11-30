@@ -14,6 +14,7 @@ Distraction Block bloquea las redes sociales en todo el Mac —en cualquier nave
   - **Total**: activarla es inmediato (la app pide confirmación); desactivarla exige solicitarlo y esperar **24 horas** (se puede cancelar). Mientras está activa puedes pedir desbloqueos por red con **espera creciente** («latencia de desbloqueo»): esperas y luego tienes el mismo tiempo de uso; cada desbloqueo del día alarga el siguiente (5 → 15 → 30 → 60 min y después se duplica). Una espera a la vez; cancelarla no cuesta nada.
 - **Reglas bloqueadas mientras protege**: con la protección activa (en cualquier modo, incluida la espera de 24 h) el servicio rechaza cambios de redes, límites, dominios, escalera y modo. El tema sí se puede cambiar.
 - Con la protección **desactivada** no se bloquea nada, pero el uso se sigue midiendo. Tras instalar, empieza desactivada en modo Suave para que configures tus reglas.
+- **Aviso al intentar entrar**: si abres una red bloqueada (en cualquier navegador o app), la app muestra un pequeño aviso animado con el motivo y, en modo Total, un botón para pedir un desbloqueo. El navegador sigue mostrando su propio error detrás. Para poder avisarte, la app sigue abierta en segundo plano al cerrar su ventana (⌘Q la cierra del todo) y se abre oculta al iniciar sesión.
 - **Historial** de 7 y 30 días con el tiempo por red y los intentos bloqueados (se guardan 90 días).
 
 ## Instalar
@@ -59,7 +60,8 @@ Todo lo hace `dblockd`, un daemon de root (LaunchDaemon `com.distractionblock.db
    - mientras el filtro DNS funciona, el resolutor del sistema (`_mdnsresponder`) solo puede enviar DNS a `127.0.0.1`, a los resolutores con dominio propio (p. ej. el DNS dividido de una VPN), a los de una VPN de túnel completo (interfaces `utun`/`ipsec`/`ppp`, y solo si la ruta hacia ese servidor pasa de verdad por el túnel) y a los DNS de la propia red (DHCP/RDNSS, que usa el asistente de portales cautivos); todo leído de `scutil --dns`. Así, poner `8.8.8.8` en Ajustes del Sistema no se salta el filtro; si pones a mano uno de los servidores permitidos, como mucho tendrás unos 5 s hasta que la comprobación lo revierta y vacíe la caché. Si pf rechaza esa regla, se avisa en la app.
    Las IP se reaprenden tras reiniciar (no se guardan) y se olvidan al cambiar de día salvo las que mantienen un bloqueo.
 4. **/etc/hosts**: una sección gestionada con los dominios bloqueados y sus prefijos habituales (`www.`, `m.`, `mobile.`, `old.`, `new.`, `mbasic.`, `music.`, `np.`, `touch.`). Si el archivo no se puede leer, no se toca.
-5. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba. Los fallos de cualquier capa (puerto 53 ocupado, `networksetup`, pf, `/etc/hosts`, políticas) se muestran en la app.
+5. **Avisos**: como los nombres bloqueados apuntan a `0.0.0.0` / `::`, macOS entrega esas conexiones a quien escuche en `127.0.0.1` / `[::1]`. El servicio escucha ahí (solo en local, puerto 443; estas redes solo cargan por HTTPS), lee el nombre pedido (SNI de TLS) y cierra sin responder; no instala certificados ni sirve páginas. Solo cuentan la dirección principal y sus prefijos web (`www.`, `m.`…) de una red bloqueada ahora mismo, no el tráfico de fondo de apps (`i.instagram.com`, `graph.facebook.com`), y como mucho un aviso por red cada 3 min. La app lo consulta cada segundo y muestra la ventana de aviso; un LaunchAgent (`com.distractionblock.agent`) la abre oculta al iniciar sesión.
+6. Tras cada cambio, vacía la caché DNS. Al recibir SIGTERM lo deja todo como estaba. Los fallos de cualquier capa (puerto 53 ocupado, `networksetup`, pf, `/etc/hosts`, políticas) se muestran en la app.
 
 La app (Tauri 2) solo habla con el daemon por un socket Unix (`/var/run/dblockd.sock`) usando JSON por líneas.
 
@@ -74,13 +76,15 @@ crates/dblock/        biblioteca única + binario dblockd
   src/ips.rs          IP vistas para dominios con IP propias (tabla de pf)
   src/ipc.rs          protocolo y cliente IPC
   src/dns.rs          servidor DNS (hickory-proto)
+  src/notice.rs       avisos de bloqueo (escucha local, SNI / Host)
   src/enforce/        efectos en el sistema tras el trait System (dnsconfig, pf, hosts, browsers)
   src/storage.rs      persistencia atómica en JSON
   src/daemon.rs       ejecución del daemon
   tests/              regresión y extremo a extremo (daemon real + DNS falso)
 app/                  app Tauri (capa fina) y su interfaz en app/ui (HTML/CSS/JS sin bundler):
-                      logic.mjs = lógica pura probada; app.js + styles.css = capa visual «Glass»; icons.svg = sprite local
-app/resources/        service.sh (instalación única), plist del LaunchDaemon
+                      logic.mjs = lógica pura probada; app.js + styles.css = capa visual «Glass»; icons.svg = sprite local;
+                      notice.html/.js/.css = ventana de aviso de bloqueo
+app/resources/        service.sh (instalación única), plists del LaunchDaemon y del LaunchAgent
 packaging/            instalador .pkg (textos, fondo, scripts pre/postinstall) y DMG (dmg/)
 scripts/              install.sh, uninstall.sh, package.sh
 ```
@@ -93,7 +97,7 @@ dig @127.0.0.1 -p 5354 instagram.com         # → 0.0.0.0
 DBLOCK_DEV=1 cargo run -p distraction-block  # la app usa /tmp/dblockd-dev.sock
 ```
 
-Opciones de prueba: `--dns`, `--socket`, `--state-dir`, `--upstream` y `--minute-secs`. Consulta [CONTRIBUTING.md](CONTRIBUTING.md).
+Opciones de prueba: `--dns`, `--notice` (en `--dev` no se abre ninguna escucha de avisos salvo que la pidas, p. ej. `--notice 127.0.0.1:8443`), `--socket`, `--state-dir`, `--upstream` y `--minute-secs`. Consulta [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Limitaciones conocidas
 
@@ -103,6 +107,7 @@ Opciones de prueba: `--dns`, `--socket`, `--state-dir`, `--upstream` y `--minute
 - Portales cautivos (Wi-Fi de hoteles o aeropuertos): los DNS de la red están permitidos, así que el asistente de macOS funciona también en modo Total; el reenvío del filtro usa esos mismos servidores.
 - Con el puerto 443 bloqueado la hora no se puede ajustar: el servicio sigue con la última hora conocida (nunca adelanta) y lo indica en la app.
 - La medición de uso es aproximada: un minuto con alguna consulta DNS de esa red cuenta como usado, incluidas recargas en segundo plano.
+- Los avisos usan el puerto local 443: si otro programa ya lo usa en `127.0.0.1` (p. ej. un servidor de desarrollo), no hay avisos (el bloqueo sigue igual); y si el servicio lo ocupa primero, ese programa no podrá abrirlo en `127.0.0.1`. Tras la instalación, el aviso funciona en cuanto abres la app o al siguiente inicio de sesión.
 - Las marcas de las redes se muestran solo para identificarlas.
 - Los dominios compartidos (`fbcdn.net`) solo se bloquean cuando todas sus redes están bloqueadas y no cuentan uso.
 - El instalador y la app no están firmados ni notarizados.

@@ -5,6 +5,7 @@ use crate::dns;
 use crate::enforce::{browsers, dnsconfig, flush_dns_cache, hosts, pf, System};
 use crate::ipc::{DaemonMode, Request, Response, Status, MAX_LINE};
 use crate::ips::SeenIps;
+use crate::notice::{self, Notices};
 use crate::rules::{Clock, Engine, Verdict};
 use crate::settings::Settings;
 use crate::storage::{DaemonState, Store};
@@ -31,6 +32,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub socket: PathBuf,
     pub dns_addrs: Vec<SocketAddr>,
+    /// Loopback listeners that see connections to blocked names (notices).
+    pub notice_addrs: Vec<SocketAddr>,
     /// Fixed upstreams; empty = discover from the system.
     pub upstreams: Vec<SocketAddr>,
     pub hosts_path: PathBuf,
@@ -113,6 +116,7 @@ pub struct Shared {
     usage_dirty: AtomicBool,
     notify: Notify,
     failures: Mutex<Failures>,
+    notices: Mutex<Notices>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -152,6 +156,7 @@ impl Shared {
             usage_dirty: AtomicBool::new(false),
             notify: Notify::new(),
             failures: Mutex::new(Failures::default()),
+            notices: Mutex::new(Notices::default()),
         }
     }
 
@@ -178,6 +183,21 @@ impl Shared {
         }
     }
 
+    /// A connection reached a notice listener asking for `host`: record it
+    /// when it is a blocked network's front door (cooldown per network).
+    pub(crate) fn on_blocked_connection(&self, host: &str) {
+        let (network, ts) = {
+            let g = lock(&self.inner);
+            let now = g.now();
+            (g.engine.blocked_front_door(host, &now), now.ts)
+        };
+        if let Some(id) = network {
+            if lock(&self.notices).record(&id, host, ts) {
+                crate::log!("intento bloqueado: {id} ({host})");
+            }
+        }
+    }
+
     pub(crate) fn upstreams(&self) -> Vec<SocketAddr> {
         self.upstreams.read().map(|g| g.clone()).unwrap_or_default()
     }
@@ -191,6 +211,7 @@ impl Shared {
             view,
             mode: self.mode,
             problems: lock(&self.failures).messages(),
+            blocked_attempt: lock(&self.notices).last().cloned(),
         }
     }
 
@@ -506,6 +527,7 @@ pub async fn run(cfg: Config) -> i32 {
     let time_sync = cfg.time_sync;
     let socket = cfg.socket.clone();
     let dns_addrs = cfg.dns_addrs.clone();
+    let notice_addrs = cfg.notice_addrs.clone();
     let shared = Arc::new(Shared::new(cfg, store));
     crate::log!("dblockd iniciado ({:?})", shared.mode);
     if lock(&shared.inner).dstate.dns.overridden {
@@ -527,6 +549,8 @@ pub async fn run(cfg: Config) -> i32 {
     } else {
         crate::log!("no se pudo abrir el puerto DNS: la configuración DNS no se modifica");
     }
+    // Blocked-site notices: optional, failures only logged.
+    notice::serve(shared.clone(), notice::bind(&notice_addrs).await);
     if time_sync {
         spawn_clock_sync(shared.clone());
     }
@@ -657,6 +681,7 @@ mod tests {
             state_dir: dir.clone(),
             socket: dir.join("s.sock"),
             dns_addrs: vec![],
+            notice_addrs: vec![],
             upstreams: vec!["127.0.0.2:53".parse().unwrap()],
             hosts_path: hosts,
             minute_secs: 60,
@@ -1113,5 +1138,31 @@ mod tests {
             parse_request(b"{nope"),
             Err(Response::Error { .. })
         ));
+    }
+
+    #[test]
+    fn blocked_connections_become_attempts_in_status() {
+        let (s, _fake, dir) = shared("notice");
+        s.on_blocked_connection("www.instagram.com");
+        assert_eq!(s.status().blocked_attempt, None, "protection off");
+        s.handle(Request::SetProtection {
+            on: true,
+            mode: Mode::Suave,
+        });
+        s.on_blocked_connection("i.instagram.com");
+        assert_eq!(s.status().blocked_attempt, None, "not a front door");
+        s.on_blocked_connection("www.instagram.com");
+        let a = s.status().blocked_attempt.unwrap();
+        assert_eq!(
+            (a.id, a.network_id.as_str(), a.host.as_str()),
+            (1, "instagram", "www.instagram.com")
+        );
+        assert!((0..=1).contains(&(s.now().ts - a.at)), "trusted time");
+        s.on_blocked_connection("instagram.com");
+        assert_eq!(s.status().blocked_attempt.unwrap().id, 1, "cooldown");
+        s.on_blocked_connection("x.com");
+        let a = s.status().blocked_attempt.unwrap();
+        assert_eq!((a.id, a.network_id.as_str()), (2, "x"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

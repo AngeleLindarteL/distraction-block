@@ -10,6 +10,8 @@ const USAGE: &str = "Uso: dblockd [--dev] [--restore] [opciones de prueba]
   --dev                 modo de prueba sin root: no toca el sistema
   --restore             deshace los cambios guardados en el estado y sale (desinstalación)
   --dns ADDR            dirección DNS (dev: 127.0.0.1:5354)
+  --notice ADDR         escucha local para avisos de bloqueo (repetible;
+                        por defecto 127.0.0.1:443 y [::1]:443; dev: ninguna)
   --socket PATH         socket IPC (dev: /tmp/dblockd-dev.sock)
   --state-dir DIR       estado (dev: ./.dev-state)
   --upstream ADDR       servidor DNS de origen fijo (repetible)
@@ -26,6 +28,12 @@ fn parse(args: &[String]) -> Result<Config, String> {
             SocketAddr::from(([127, 0, 0, 1], 53)),
             SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 53)),
         ],
+        // Only HTTPS: the blocked networks are HTTPS-only (HSTS), and leaving
+        // port 80 alone avoids clashing with local web servers.
+        notice_addrs: vec![
+            SocketAddr::from(([127, 0, 0, 1], 443)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443)),
+        ],
         upstreams: vec![],
         hosts_path: PathBuf::from("/etc/hosts"),
         minute_secs: 60,
@@ -37,8 +45,10 @@ fn parse(args: &[String]) -> Result<Config, String> {
         cfg.state_dir = PathBuf::from("./.dev-state");
         cfg.socket = PathBuf::from(DEV_SOCKET);
         cfg.dns_addrs = vec![SocketAddr::from(([127, 0, 0, 1], 5354))];
+        cfg.notice_addrs = vec![];
         cfg.time_sync = false;
     }
+    let mut notice = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("falta el valor de {a}"));
@@ -49,11 +59,15 @@ fn parse(args: &[String]) -> Result<Config, String> {
             "--socket" => cfg.socket = PathBuf::from(val()?),
             "--state-dir" => cfg.state_dir = PathBuf::from(val()?),
             "--upstream" => cfg.upstreams.push(addr(val()?)?),
+            "--notice" => notice.push(addr(val()?)?),
             "--minute-secs" if dev => {
                 cfg.minute_secs = val()?.parse().map_err(|_| "--minute-secs inválido")?
             }
             other => return Err(format!("opción desconocida: {other}")),
         }
+    }
+    if !notice.is_empty() {
+        cfg.notice_addrs = notice;
     }
     Ok(cfg)
 }

@@ -178,3 +178,38 @@ test("splitQuiet groups silent always-blocked networks", () => {
   assert.deepEqual(off.quiet.map((n) => n.id), ["q", "f"]);
   assert.deepEqual(off.cards.map((n) => n.id), ["u"]);
 });
+
+test("noticeView", () => {
+  const attempt = (network_id, host = network_id + ".com") => ({ id: 1, network_id, host, at: 100 });
+  const ig = net("instagram", { kind: "Blocked" }, { name: "Instagram", tile_color: "#E4405F" });
+  const rd = net("reddit", { kind: "Blocked" }, { name: "Reddit", limit_min: 30, can_unlock: false });
+  const yt = net("youtube", { kind: "Waiting", until: 100 + 12 * 60, grant_min: 15 }, { name: "YouTube" });
+  const custom = net("custom", { kind: "Blocked" }, { name: "Personalizado" });
+  const nets = [ig, rd, yt, custom];
+  const st = (a, extra = {}) => status(nets, { now: 100, blocked_attempt: a, ...extra });
+
+  assert.equal(L.noticeView(st(null)), null);
+  assert.equal(L.noticeView(st(undefined)), null);
+  assert.equal(L.noticeView(st(attempt("tiktok"))), null, "unknown network");
+
+  const v = L.noticeView(st(attempt("instagram", "www.instagram.com")));
+  assert.equal(v.net, ig);
+  assert.equal(v.title, "Instagram está bloqueado");
+  assert.equal(v.reason, "Protección Total · Siempre bloqueada");
+  assert.equal(v.host, "www.instagram.com");
+  assert.equal(v.unlock, "Pedir desbloqueo · espera de 15 min");
+
+  const r = L.noticeView(st(attempt("reddit"), { protection: prot(true, "suave") }));
+  assert.equal(r.reason, "Protección Suave · Límite de 30 min alcanzado");
+  assert.equal(r.unlock, null);
+
+  assert.equal(L.noticeView(st(attempt("youtube"))).reason, "Tu desbloqueo llega en 12 min");
+  assert.equal(L.noticeView(st(attempt("custom", "foo.example"))).title, "foo.example está bloqueado");
+
+  // State changed since the attempt.
+  const free = net("instagram", { kind: "Allowed", remaining_free_min: 75 }, { name: "Instagram" });
+  assert.equal(L.noticeView(status([free], { now: 100, blocked_attempt: attempt("instagram") })).reason, "Te quedan 1 h 15 min hoy");
+  const unl = net("instagram", { kind: "Unlocked", until: 900, grant_min: 5 }, { name: "Instagram" });
+  assert.equal(L.noticeView(status([unl], { blocked_attempt: attempt("instagram") })).reason, "Desbloqueo temporal activo");
+  assert.equal(L.noticeView(st(attempt("instagram"), { protection: prot(false) })).reason, "Protección desactivada");
+});
