@@ -23,6 +23,7 @@ exclude_re = [
   "daemon.rs:.*replace (>=|&&) with .* in run\\b",
   # Thin CLI entry point.
   "bin/dblockd.rs",
+  # `suffix[i + 1..]` in DomainIndex::lookup: `-`/`*` make the loop spin
+  # forever, so they only ever time out (detected, but they'd fail the run).
+  "catalog.rs:.*replace \\+ with .* in DomainIndex::lookup\\b",
 ]
-# Note: `DomainIndex::lookup` mutants on `suffix[i + 1..]` loop forever and
-# are reported as TIMEOUT, i.e. detected.

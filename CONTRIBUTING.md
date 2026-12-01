@@ -14,7 +14,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace          # unitarios + tests/regression.rs + tests/e2e.rs
 node --test app/ui/logic.test.mjs             # lógica de la interfaz
-cargo mutants -j 4              # opcional (~10 min); exclusiones justificadas en .cargo/mutants.toml
+cargo mutants -j 4              # opcional (~10 min; en CI solo a mano, en 4 partes); exclusiones en .cargo/mutants.toml
 ```
 
 ## Principios
