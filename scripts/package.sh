@@ -39,7 +39,11 @@ osascript -l JavaScript -e 'function run(a) { ObjC.import("AppKit");
   if (!$.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, a[1], 0)) throw "setIcon" }' \
   "$ROOT/app/icons/icon.icns" "$OUT"
 VENV="$ROOT/target/dmg-venv"
-[ -x "$VENV/bin/dmgbuild" ] || { python3 -m venv "$VENV" && "$VENV/bin/pip" install -q dmgbuild==1.6.7; }
+if [ ! -x "$VENV/bin/dmgbuild" ]; then
+  rm -rf "$VENV"
+  python3 -m venv "$VENV"
+  "$VENV/bin/pip" install -q dmgbuild==1.6.7
+fi
 DMG="$WORK/DistractionBlock-$VERSION.dmg"
 "$VENV/bin/dmgbuild" -s "$ROOT/packaging/dmg/settings.py" -D pkg="$OUT" \
   -D dir="$ROOT/packaging/dmg" -D icon="$ROOT/app/icons/icon.icns" "Distraction Block" "$DMG"

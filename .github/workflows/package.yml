@@ -23,6 +23,10 @@ jobs:
       - name: tauri-cli
         if: steps.tauri-cache.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --locked --version "$TAURI_CLI_VERSION"
+      # Fixed Python for dmgbuild's venv (the runner's default can lack ensurepip).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Construir instalador
         run: ./scripts/package.sh
       - uses: actions/upload-artifact@v4
